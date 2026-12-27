@@ -1,4 +1,5 @@
 #include "engine/ChatSession.h"
+#include "engine/ChatReasoning.h"
 #include <QtTest>
 #include <QImage>
 
@@ -21,6 +22,97 @@ class Session : public ChatSession {
 class ChatTests : public QObject {
     Q_OBJECT
   private slots:
+    void effortCapabilities() {
+        auto parse=[](const char *json) { return QJsonDocument::fromJson(json).object(); };
+        const auto props=parse(R"({"chat_template_caps":{"reasoning_effort_levels":["low","medium","high","high","bogus"],"reasoning_effort_rejected":["medium"]}})");
+        QCOMPARE(ChatReasoning::options("llama","fixture",props),QStringList({"auto","low","high"}));
+        QVERIFY(ChatReasoning::options("unknown","fixture",props).isEmpty());
+        QVERIFY(ChatReasoning::options("llama","fixture",{}).isEmpty());
+        const auto locked=parse(R"({"data":[{"id":"fixture","reasoning":{"thinks":null,"efforts":[]}}]})");
+        QVERIFY(ChatReasoning::options("splash","fixture",locked).isEmpty());
+        const auto binary=parse(R"({"data":[{"id":"fixture","reasoning":{"thinks":false,"efforts":[]}}]})");
+        QCOMPARE(ChatReasoning::options("splash","fixture",binary),QStringList({"auto","none","on"}));
+        QVERIFY(ChatReasoning::options("splash","other",binary).isEmpty());
+        QJsonObject body;
+        ChatReasoning::apply(body,"llama","on");
+        QVERIFY(body["chat_template_kwargs"].toObject()["enable_thinking"].toBool());
+        ChatReasoning::apply(body,"llama","none");
+        QCOMPARE(body["chat_template_kwargs"].toObject()["enable_thinking"],QJsonValue(false));
+    }
+    void effortRequest() {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        qputenv("LLM_STUDIO_HOME",home.path().toUtf8());
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        class Probe : public Session {
+          public:
+            using Session::Session;
+            QJsonObject body;
+            void postChat(QNetworkRequest,QByteArray data) override {
+                body = QJsonDocument::fromJson(data).object();
+                queuedChat=[]{};
+            }
+            void select(QString engine,QString generation) {
+                setArchive(engine,"fixture");
+                syncEffort(generation);
+            }
+        } chat(server.serverPort());
+        auto reply=[&](QTcpSocket *peer,QByteArray data) {
+            peer->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "+
+                        QByteArray::number(data.size())+"\r\n\r\n"+data);
+            peer->disconnectFromHost();
+        };
+        chat.select("splash","one");
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *peer=server.nextPendingConnection();
+        QTRY_VERIFY(peer->peek(4096).startsWith("GET /v1/models "));
+        reply(peer,R"({"data":[{"id":"other","reasoning":{"thinks":true,"efforts":["medium"]}},{"id":"fixture","reasoning":{"thinks":true,"efforts":["low","high","xhigh"]}}]})");
+        QTRY_COMPARE(chat.effortOptions(),QStringList({"auto","none","low","high","xhigh"}));
+        chat.setEffort("medium");
+        QCOMPARE(chat.effort(),"auto");
+        QVERIFY(chat.send("hello",{}));
+        QVERIFY(!chat.body.contains("reasoning_effort"));
+        QVERIFY(!chat.body.contains("chat_template_kwargs"));
+        chat.cancel();
+        chat.setEffort("high");
+        chat.select("splash","one");
+        QVERIFY(chat.send("hello",{}));
+        QCOMPARE(chat.body["reasoning_effort"].toString(),"high");
+        chat.setEffort("low");
+        QCOMPARE(chat.effort(),"high");
+        chat.cancel();
+        chat.setEffort("none");
+        QVERIFY(chat.send("hello",{}));
+        QCOMPARE(chat.body["reasoning_effort"].toString(),"none");
+        chat.cancel();
+        chat.select("llama","two");
+        QVERIFY(chat.effortOptions().isEmpty());
+        QCOMPARE(chat.effort(),"auto");
+        QTRY_VERIFY(server.hasPendingConnections());
+        peer=server.nextPendingConnection();
+        QTRY_VERIFY(peer->peek(4096).startsWith("GET /props "));
+        reply(peer,R"({"chat_template_caps":{"reasoning_effort_levels":["low","medium","high"]}})");
+        QTRY_COMPARE(chat.effortOptions().size(),4);
+        chat.setEffort("medium");
+        QVERIFY(chat.send("hello",{}));
+        QCOMPARE(chat.body["reasoning_effort"].toString(),"medium");
+        chat.cancel();
+        chat.select("llama","three");
+        QCOMPARE(chat.effort(),"auto");
+        QTRY_VERIFY(server.hasPendingConnections());
+        peer=server.nextPendingConnection();
+        QTRY_VERIFY(peer->bytesAvailable()>0);
+        chat.enableOcr();
+        chat.select("llama","three");
+        reply(peer,R"({"chat_template_caps":{"reasoning_effort_levels":["low"]}})");
+        QTest::qWait(30);
+        QVERIFY(chat.effortOptions().isEmpty());
+        QVERIFY(chat.send("ocr",{}));
+        QVERIFY(!chat.body.contains("reasoning_effort"));
+        QCOMPARE(chat.body["chat_template_kwargs"].toObject()["enable_thinking"],QJsonValue(false));
+        chat.cancel();
+    }
     void pasteRequest() {
         QTemporaryDir home;
         QVERIFY(home.isValid());
@@ -101,6 +193,11 @@ class ChatTests : public QObject {
         QTRY_VERIFY(!chat.generating());
         QCOMPARE(chat.property("answer").toString(),QString("ok"));
         QVERIFY(chat.send("more",{}));
+        const auto turns=chat.property("pastTurns").toList();
+        QCOMPARE(turns.size(),1);
+        QCOMPARE(turns.first().toMap().value("question").toString(),"hello");
+        QCOMPARE(turns.first().toMap().value("reasoning").toString(),"thinking");
+        QCOMPARE(turns.first().toMap().value("answer").toString(),"ok");
         QTRY_VERIFY(server.hasPendingConnections());
         peer=server.nextPendingConnection();
         QTRY_VERIFY(peer->peek(65536).contains("more"));
@@ -110,6 +207,9 @@ class ChatTests : public QObject {
         Session restored(server.serverPort());
         restored.openChat(0);
         QVERIFY(restored.property("transcript").toString().contains("hello"));
+        const auto restoredTurns=restored.property("pastTurns").toList();
+        QCOMPARE(restoredTurns.size(),1);
+        QVERIFY(!restoredTurns.first().toMap().contains("reasoning"));
         QVERIFY(!restored.property("transcript").toString().contains("thinking"));
         QVERIFY(!restored.property("transcript").toString().contains("more"));
         chat.clear();

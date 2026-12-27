@@ -116,6 +116,14 @@ with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp
             assert result["filePaths"] == [result["weightPath"]]
         assert call("inspect", identifier)["id"] == identifier
         assert not call("check", identifier, "--offline")["available"]
+        # Removing a synthetic file is a local integrity failure, not an upstream update.
+        weight.unlink()
+        assert not call("check", identifier, "--offline")["available"]
+        repair = call("repair", identifier, "--direct", "--dry-run")
+        assert repair["paths"] == [repo+"/"+filename] and repair["bytes"] == len(data)
+        part.write_bytes(data)
+        assert call("repair", identifier, "--direct", "--yes")["phase"] == "completed"
+        assert weight.read_bytes() == data and not part.exists()
         call("alias", "set", identifier, "sample")
         # A different revision or an alternative edition is not an update to this weight.
         new_rev = "2" * 40
@@ -130,6 +138,8 @@ with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp
         preview = call("update", "--alias", "sample", "--direct", "--dry-run", "--offline")
         assert preview["available"] and preview["changedFiles"] == [filename] and preview["bytes"] == 3
         assert preview["route"] == "direct" and preview["dryRun"]
+        assert call("update", identifier, "--file", filename, "--dry-run", "--offline")["changedFiles"] == [filename]
+        call("update", identifier, "--file", "wrong.gguf", "--dry-run", "--offline", code=4)
         batch = call("check", "--all", "--offline", "--direct")["items"]
         assert len(batch) == 1 and batch[0]["status"] == "update" and batch[0]["id"] == identifier
         assert batch[0]["route"] == "direct" and batch[0]["changedFiles"] == [filename]

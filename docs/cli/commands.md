@@ -105,6 +105,11 @@ REPO 表示作者/仓库。MODEL 优先使用本地模型 ID，也可输入唯�
 ```sh
 modelisle list --table
 modelisle inspect ID
+modelisle verify ID --table
+modelisle verify ID --engine llama --sha256
+modelisle repair ID --direct --dry-run
+modelisle repair ID --file FILE --from /path/to/copy --dry-run
+modelisle update ID --file FILE --direct --dry-run
 modelisle check ID --direct
 modelisle update ID --direct --dry-run
 modelisle update ID --direct
@@ -112,10 +117,12 @@ modelisle update ID --direct
 
 把 `ID` 换成本地模型 ID，也可以用 `--alias my-model`。示例中的 `--direct` 同时让本次检查和权重下载直连。省略时沿用模型下载设置。
 
-- `check` 刷新仓库元数据，对比本地登记的 SHA-256、文件大小和磁盘大小。只改说明或新增其他量化不会提示更新。此检查不会重新计算本地大文件的哈希。
+- `verify` 按启动配置检查权重、视觉投影、草稿模型及工具。加 `--sha256` 读取文件进行校验，文件变化后原结果失效。必需项异常时返回 4，`--json` 的报告仍写入标准输出。
+- `repair` 按已登记的版本、文件大小和哈希修复异常权重或视觉投影。`FILE` 是仓库内的文件路径。加 `--from` 校验本地副本，匹配后才替换。TUI 模型页按 `F` 查看文件，`V` 校验，`R` 修复，`U` 检查更新，`Enter` 更新所选文件，`A` 更新全部有变化的模型文件。
+- `check` 刷新仓库元数据，对比本地清单和上游的 SHA-256、文件大小。只改说明或新增其他量化不会提示更新。此检查不会重新计算本地大文件的哈希。
 - `update` 会重新检查，列出改动的文件和下载大小，确认后只下载变化的部分。`--dry-run` 仅预览，脚本中用 `--yes` 明确确认。`check --offline` 和 `update --offline --dry-run` 只看缓存，可能滞后。
 - 支持有可验证仓库来源的本地 GGUF 模型。保留原来的模型 ID、量化、已选视觉投影、别名和配置。上游文件改名或分片布局不匹配时会停止，请用 `modelisle versions 作者/仓库` 核对。更新前先停止使用该模型的实例。也可在桌面「本地模型」中检查更新并选择「更新分片」。
-- 下载文件通过校验后才会切换，上一版保存在工作空间的 `run/backups/models/ID`。备份需要原文件完整且文件系统支持同盘硬链接。
+- 下载文件通过校验后才会切换，上一版保存在工作空间的 `run/backups/models/ID`。备份只包含本地仍存在的文件，需要文件系统支持同盘硬链接。
 
 前台下载或更新完成后列出实际模型目录和主权重路径。使用 `-d` 在后台执行时，可用 `modelisle download status ID` 查询结果。随时可用 `modelisle inspect ID --json` 查看 `directory`、`weightPath` 和全部已登记且存在的文件路径 `filePaths`。多分片主权重的 `weightPath` 指向首个分片。
 
@@ -137,9 +144,14 @@ modelisle studiofile import ./bundle --yes
 
 ## 批量检查与 DFlash2
 
-从桌面「本地模型 → 更新与组件」进入时，窗口锁定选中的模型。DFlash2 区域的推理工具只决定草稿模型的格式和关联，不会切换服务。按作者、关键词、完整仓库名或 Hugging Face 链接搜索。展开来源可以选择具体文件。TUI 模型页按 `D` 打开同一列表，`E` 切换工具，`/` 搜索，方向键选择文件，`Enter` 核对并确认，`Esc` 取消。
+在桌面端的「本地模型」选中主模型，「文件更新」列出各文件的更新和下载量。「DFlash2 绑定」按推理工具列出关联，可选择本地组件、更换、解除绑定或搜索其他来源。解除绑定保留共享文件。绑定只影响当前模型和对应工具，下次启动生效。
+
+在 TUI 模型页按 `D` 查看本地绑定，`E` 切换工具，`/` 搜索，`L` 返回本地列表，`X` 解除绑定。方向键选择，`Enter` 核对并确认，`Esc` 取消。
 
 ```sh
+modelisle draft bindings ID --table
+modelisle draft bind ID --engine llama --folder _shared/DFlash2/FOLDER --dry-run
+modelisle draft unlink ID --engine llama --dry-run
 modelisle draft search ID --engine llama --table
 modelisle draft search ID --engine splash --query assistant --json
 modelisle draft link ID --engine llama --repo AUTHOR/REPO --file draft-Q8_0.gguf --dry-run
@@ -150,7 +162,25 @@ modelisle update ID --draft --engine llama --dry-run
 
 `llama` 需要支持 `draft-dflash2` 的 llama.cpp 和 GGUF 草稿文件。`splash` 在 macOS 使用配置与 Safetensors。名称、架构与标签只能提供候选，尤其要确认工具能读取上游的打包量化格式。指定 `--quant` 后如果仍有多个文件，命令返回退出码 3，需用 `--file` 指定完整相对路径。
 
-`draft search` 只查元数据，`--offline` 只用缓存和本地清单。关联前显示当前来源、目标文件和下载量。新文件校验成功后才会修改所选模型与工具的关联，保留原组件及其他模型的关联。一个模型关联多种工具时，`update ID --draft` 需要指定 `--engine`。
+`draft search` 只查元数据，`--offline` 只用缓存和本地清单。搜索优先列出主模型同仓库的草稿文件，包括文件名带独立 `dflash-` 标记的 GGUF。JSON 的 `sourceCount` 按仓库统计，`versionCount` 按仓库和文件路径统计，`partial` 表示结果可能不完整。`engineVersion` 是当前安装的工具版本，`compatibilityReason` 给出判断依据。`compatibility` 的取值如下。
+
+- `verified` 表示当前版本、主模型与草稿文件有草稿 token 被采纳的记录。
+- `supported` 表示该版本支持相应格式，实际搭配仍需验证。`check-local-group-size` 表示摘要缺少量化分组大小，绑定前还会检查本地配置。
+- `incompatible` 表示架构或量化等条件明确不满足。保留搜索结果和原绑定，禁止下载关联及更新，可解除绑定。
+- `candidate` 表示仅有名称、架构或标签提示匹配，`unknown` 表示信息不足。未知工具版本不会套用其他版本的规则。
+
+`ruleSource` 按优先级给出实际采用的规则来源。
+
+1. `manifest` 读取与当前工具、版本和格式匹配的能力声明。
+2. `probe` 只读分析本机工具。Splash 读取校验函数的量化条件，llama.cpp 识别编译产物中的 DFlash2 枚举。不会执行外部脚本或启动推理。工具更换后自动重新探测。未知的校验代码结构会继续查规则。
+3. `signed` 使用当前工作区内已通过签名验证的 GitHub 规则。三端共享 24 小时检查间隔。桌面端在启动后及运行期间后台检查，命令行和 TUI 在联网搜索草稿时检查。命令行的草稿更新和批量检查也会触发检查。`--offline` 和 `HF_HUB_OFFLINE=1` 禁止该次查询联网。请求只包含固定的公开规则文件地址，不带模型名或本地路径。失败时保留上一次有效缓存。
+4. `builtin` 使用随程序提供的版本规则。没有匹配项时返回 `unknown`，保留手动选择。
+
+维护者可用 `python3 scripts/sign-draft-rules.py --key /secure/path/key.pem` 签署 `resources/draft-capabilities.json`。签名文件为 `resources/draft-capabilities.signed.json`，发布到仓库 main 分支后生效。使用 RSA-3072 和 SHA-256，程序内置 `resources/draft-rules-public.b64` 公钥。私钥应单独备份，切勿放入仓库。更新文件的签名序号取自 Unix 秒数，必须比已缓存文件新。Linux 构建需要 OpenSSL 开发库。
+
+内置规则见 `resources/draft-capabilities.json`。安装器可以在工具的版本清单中提供同结构的 `draftCapabilities` 对象，用单个 `version` 代替版本列表，只有工具标识、版本和格式都相符时才优先采用。Splash 的规则依据对应版本的 [components.py](https://github.com/incoai/splash/blob/1.9.2/install/components.py)，llama.cpp 依据 [draft-dflash2 支持](https://github.com/ggml-org/llama.cpp/blob/b13368/common/speculative.cpp)。
+
+关联前显示当前来源、目标文件和下载量。新文件校验成功后才会修改所选模型与工具的关联，保留原组件及其他模型的关联。一个模型关联多种工具时，`update ID --draft` 需要指定 `--engine`。
 
 
 ```sh

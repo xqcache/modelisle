@@ -345,6 +345,12 @@ int service(QStringList args) {
     }
     auto info = launchInstance(req,allowOverBudget);
     auto id = idOf(info);
+    auto launchError=[&](const Map &row,QString fallback) {
+        if (row.contains("projectorType"))
+            fallback=row.value("engine").toString()+" · "+row.value("projectorFile").toString()+
+                " · unknown projector type: "+row.value("projectorType").toString();
+        return fallback+" · modelisle logs "+id;
+    };
     std::signal(SIGINT,interrupt);
     std::signal(SIGTERM,interrupt);
     if (run) {
@@ -354,7 +360,7 @@ int service(QStringList args) {
             info = instance(id);
         }
         if (canceled) return 130;
-        if (info["state"]!="ready") fail(1,"Model not ready. See modelisle logs "+id);
+        if (info["state"]!="ready") fail(1,launchError(info,tr("Model not ready","模型未就绪")));
         chat(info,prompt,temporary);
     } else {
         print(info,(info["reused"].toBool()?tr("Reused ","已复用 "):QString())+id+"  http://127.0.0.1:"+info["port"].toString()+"/v1  "+info["state"].toString());
@@ -364,7 +370,7 @@ int service(QStringList args) {
             auto state = instance(id);
             if (state.isEmpty() || state["state"]=="stopping") return 0;
             if (state["state"]=="unauthorized") fail(1,"Worker authentication failed");
-            if (state["state"]=="failed") fail(1,"Engine exited. See modelisle logs "+id);
+            if (state["state"]=="failed") fail(1,launchError(state,tr("Engine exited","推理工具已退出")));
         }
         stop(id);
     }

@@ -18,6 +18,7 @@ class DaemonSession final : public ChatSession {
     int port = 0;
     bool checking = false, pendingAction = false;
     QString error;
+    QSet<QString> starting;
     QTimer poll;
     QPointer<QFutureWatcher<Map>> validating;
     void apply(const Map &report);
@@ -45,5 +46,6 @@ class DaemonSession final : public ChatSession {
     void loginChanged();
     void servicesChanged();
     void notice(QString text);
+    void startFailed(QVariantMap instance);
     void memoryWarning(QString text, QString token);
 };

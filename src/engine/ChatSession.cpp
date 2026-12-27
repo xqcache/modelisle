@@ -1,4 +1,5 @@
 #include "ChatSession.h"
+#include "ChatReasoning.h"
 #include "daemon/Ocr.h"
 #include "core/History.h"
 #include <QImageReader>
@@ -13,12 +14,12 @@ namespace {
 class ChatDocument final : public QTextDocument {
     QVariant loadResource(int, const QUrl &) override { return {}; }
 };
+}
 
-QString messageHtml(const QString &label, const QString &text, bool markdown) {
+QString ChatSession::formatAnswer(const QString &text, bool markdown) const {
     if (text.isEmpty()) return {};
-    const auto heading = "<p style='margin-top:12px'><b>" + label + "</b></p>";
     if (!markdown)
-        return heading + "<p style='white-space:pre-wrap'>" + text.toHtmlEscaped().replace("\n","<br>") + "</p>";
+        return "<p style='white-space:pre-wrap'>" + text.toHtmlEscaped().replace("\n","<br>") + "</p>";
     ChatDocument doc;
     doc.setMarkdown(text, QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub) | QTextDocument::MarkdownNoHTML);
     auto html = doc.toHtml();
@@ -26,21 +27,22 @@ QString messageHtml(const QString &label, const QString &text, bool markdown) {
     html = html.mid(start,html.lastIndexOf("</body>") - start);
     static const QRegularExpression image("<img\\b[^>]*>");
     html.replace(image, "[图片]");
-    return heading + html;
-}
-}
-
-void ChatSession::appendHistory(bool assistant, const QString &text) {
-    transcript += (assistant ? "回答\n" : "你\n") + text + "\n\n";
-    unrendered.append({assistant,text});
+    return html;
 }
 
-QString ChatSession::renderedChat() {
-    for (const auto &[assistant,text] : std::as_const(unrendered))
-        renderedHistory += messageHtml(assistant ? "回答" : "你",text,assistant);
-    unrendered.clear();
-    return renderedHistory + messageHtml("你",question,false) +
-           messageHtml("推理",reasoning,false) + messageHtml("回答",answer,true);
+void ChatSession::resetTiming() {
+    askedAt.clear();
+    repliedAt.clear();
+    reasoningClock.invalidate();
+    answerClock.invalidate();
+    outputTokens=0;
+    thoughtMs=answerMs=0;
+}
+
+QVariantMap ChatSession::currentTurn() const {
+    return {{"question",question},{"answer",answer},{"reasoning",reasoning},
+            {"askedAt",askedAt},{"repliedAt",repliedAt},{"thoughtMs",thoughtMs},
+            {"tokens",outputTokens},{"answerMs",answerMs},{"result",result},{"image",imageTurn}};
 }
 
 static constexpr int imageLimit = 16 * 1024 * 1024;
@@ -109,6 +111,63 @@ QNetworkReply *ChatSession::recognize(const QString &prompt,const QByteArray &im
     return network.post(request,Ocr::payload(chatModel,chatParameters.value("replyLimit",4096).toInt(),prompt,image));
 }
 
+void ChatSession::setEffort(const QString &value) {
+    if (generating() || !ready || !effortChoices.contains(value) || value == chosenEffort) return;
+    chosenEffort = value;
+    emit effortChanged();
+}
+
+void ChatSession::syncEffort(const QString &instance) {
+    const auto path = ChatReasoning::endpoint(archiveEngine);
+    auto url = chatRequest.url();
+    const bool probe = ready && !chatParameters.value("ocr").toBool() && !path.isEmpty()
+        && !chatModel.isEmpty() && QHostAddress(url.host()).isLoopback();
+    const QStringList identity = probe
+        ? QStringList{archiveEngine, archiveModel, chatModel, url.toString(), instance} : QStringList{};
+    if (identity == effortIdentity) return;
+    effortIdentity = identity;
+    if (auto *old = effortProbe.data()) {
+        effortProbe.clear();
+        old->abort();
+    }
+    effortChoices.clear();
+    chosenEffort = "auto";
+    emit effortChanged();
+    if (!probe) return;
+
+    auto request = chatRequest;
+    url.setPath(path);
+    request.setUrl(url);
+    request.setTransferTimeout(3000);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+    requestEffortOptions(request, true);
+}
+
+void ChatSession::requestEffortOptions(QNetworkRequest request, bool retry) {
+    auto *reply = network.get(request);
+    effortProbe = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, retry] {
+        reply->deleteLater();
+        if (effortProbe != reply) return;
+        effortProbe.clear();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (!ready) return;
+        if (reply->error() != QNetworkReply::NoError || status != 200) {
+            // A freshly started service may answer its health check before the model API.
+            if (retry && (!status || status == 503)) {
+                QTimer::singleShot(1500, this, [this, id = effortIdentity, request = reply->request()] {
+                    if (ready && effortIdentity == id && !effortProbe && effortChoices.isEmpty())
+                        requestEffortOptions(request, false);
+                });
+            }
+            return;
+        }
+        const auto data = QJsonDocument::fromJson(reply->readAll()).object();
+        effortChoices = ChatReasoning::options(archiveEngine, chatModel, data);
+        emit effortChanged();
+    });
+}
+
 bool ChatSession::send(QString prompt, QUrl attachment) {
     if (generating() || (prompt.trimmed().isEmpty() && attachment.isEmpty()))
         return false;
@@ -154,10 +213,13 @@ bool ChatSession::send(QString prompt, QUrl attachment) {
     auto messages = ocr && !attachment.isEmpty() ? QJsonArray{} : conversation;
     messages.append(turn);
     if (completed) {
-        appendHistory(false,question);
-        appendHistory(true,answer);
+        transcript+="你\n"+question+"\n\n回答\n"+answer+"\n\n";
+        pastTurns.append(currentTurn());
+        emit turnsChanged();
     }
     completed = false;
+    resetTiming();
+    askedAt=QTime::currentTime().toString("HH:mm");
     question = prompt.size() > 4000 ? prompt.left(4000) + "\n…（仅缩略显示输入）" : prompt;
     imageTurn = !imageName.isEmpty();
     if (imageTurn)
@@ -176,6 +238,8 @@ bool ChatSession::send(QString prompt, QUrl attachment) {
         payload["temperature"] = chatParameters.value("temperature").toDouble();
     if (ocr)
         payload["chat_template_kwargs"] = QJsonObject{{"enable_thinking", false}};
+    else if (effortChoices.contains(chosenEffort))
+        ChatReasoning::apply(payload, archiveEngine, chosenEffort);
     const auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     discardPaste();
     if (pageActive) {
@@ -218,6 +282,10 @@ void ChatSession::postChat(QNetworkRequest request, QByteArray body) {
                 } else result += " · 对话未保存";
             }
         }
+        // Completion token counts can include reasoning, so measure from the first output.
+        if (reasoningClock.isValid()) answerMs=reasoningClock.elapsed();
+        else if (answerClock.isValid()) answerMs=answerClock.elapsed();
+        if (reasoningClock.isValid() && !answerClock.isValid()) thoughtMs=reasoningClock.elapsed();
         stream = nullptr;
         turn = {};
         reply->deleteLater();
@@ -252,13 +320,24 @@ void ChatSession::consume(QNetworkReply *reply) {
         if (!choices.isEmpty()) {
             const auto choice = choices.first().toObject();
             const auto delta = choice.value("delta").toObject();
-            answer += delta.value("content").toString();
-            reasoning += delta.value("reasoning_content").toString(delta.value("reasoning").toString());
+            const auto chunk=delta.value("content").toString();
+            const auto thought=delta.value("reasoning_content").toString(delta.value("reasoning").toString());
+            if (repliedAt.isEmpty() && (!chunk.isEmpty() || !thought.isEmpty()))
+                repliedAt=QTime::currentTime().toString("HH:mm");
+            if (!thought.isEmpty() && !reasoningClock.isValid()) reasoningClock.start();
+            if (!chunk.isEmpty() && !answerClock.isValid()) {
+                if (reasoningClock.isValid()) thoughtMs=reasoningClock.elapsed();
+                answerClock.start();
+            }
+            answer += chunk;
+            reasoning += thought;
             if (!result.startsWith("生成失败")) {
                 result = choice.value("finish_reason") == "length" ? "已达到输出上限" : "正在生成";
             }
         }
-        const int promptTokens = event.value("usage").toObject().value("prompt_tokens").toInt();
+        const auto usage=event.value("usage").toObject();
+        const int promptTokens=usage.value("prompt_tokens").toInt();
+        outputTokens=usage.value("completion_tokens").toInt(outputTokens);
         if (promptTokens > 0 && !result.startsWith("生成失败"))
             result = (result == "已达到输出上限" ? result : QString("生成完成")) +
                      QString(" · 输入 %1 token").arg(promptTokens);
@@ -325,12 +404,21 @@ void ChatSession::openChat(int index) {
     if (rows.isEmpty()) return;
     newChat();
     activeChat=id;
+    QVariantMap previous;
     for (const auto &row : rows) {
         auto m=row.toMap();
         auto role=m.value("role").toString(), text=m.value("content").toString();
-        appendHistory(role=="assistant",text);
+        const bool assistant=role=="assistant";
+        transcript+=(assistant ? "回答\n" : "你\n")+text+"\n\n";
+        if (!assistant) previous={{"question",text},{"image",m.value("image")}};
+        else {
+            previous["answer"]=text;
+            pastTurns.append(previous);
+            previous.clear();
+        }
         conversation.append(QJsonObject{{"role",role},{"content",text}});
     }
+    emit turnsChanged();
     result="已恢复文字记录";
     emit archivesChanged();
     emit responseChanged();
@@ -344,8 +432,10 @@ void ChatSession::newChat() {
     emit archivesChanged();
     conversation = {};
     transcript.clear();
-    unrendered.clear();
-    renderedHistory.clear();
+    pastTurns.clear();
+    emit turnsChanged();
+    resetTiming();
+    imageTurn=false;
     completed = false;
     question.clear();
     answer.clear();

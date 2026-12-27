@@ -26,7 +26,7 @@ ColumnLayout {
                 PanelTitle { text: qsTr("DFlash2 草稿模型") }
                 Item { Layout.fillWidth: true }
                 Btn {
-                    text: qsTr("更新与组件")
+                    text: qsTr("搜索草稿模型")
                     kind: "soft"
                     onClicked: win.showModelFiles(panel.target.id || "")
                 }
@@ -63,7 +63,7 @@ ColumnLayout {
             anchors.centerIn: parent
             visible: !list.count
             color: win.colors.muted
-            text: qsTr("暂无 DFlash2 组件，请在「更新与组件」中选择来源")
+            text: qsTr("暂无 DFlash2 组件，请在「搜索草稿模型」中选择来源")
         }
         delegate: Card {
             id: row
@@ -77,7 +77,8 @@ ColumnLayout {
                 anchors.margins: 16
                 spacing: 8
                 RowLayout {
-                    PanelTitle { Layout.fillWidth: true; text: row.modelData.name + " · " + row.modelData.engine }
+                    PanelTitle { Layout.fillWidth: true; text: row.modelData.name + " · " + row.modelData.engine + " " + (row.modelData.engineVersion || "") }
+                    Pill { text: win.draftLabel(row.modelData); ink: row.modelData.compatibility === "incompatible" ? win.colors.danger : win.colors.accent }
                     Pill { visible: row.bound; text: qsTr("当前关联") }
                     LabelText { text: !row.modelData.ready ? qsTr("文件不完整") : (row.modelData.revision || "").slice(0,10) || qsTr("本地导入") }
                     LabelText { text: win.pretty(row.modelData.bytes) }
@@ -107,7 +108,7 @@ ColumnLayout {
                     Item { Layout.fillWidth: true }
                     Btn {
                         objectName: "bindDraft"
-                        text: row.bound ? qsTr("解除关联") : qsTr("更新与组件")
+                        text: row.bound ? qsTr("解除关联") : qsTr("搜索草稿模型")
                         kind: "major"
                         enabled: panel.canBind
                         onClicked: {

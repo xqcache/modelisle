@@ -1,4 +1,5 @@
 #include "Tools.h"
+#include "DraftCompatibility.h"
 #include "network/DownloadRoute.h"
 #include "LlamaRelease.h"
 #ifndef STUDIO_HEADLESS
@@ -158,6 +159,11 @@ void Tools::interruptForExit() {
 }
 
 void Tools::finish(QString msg) {
+    if (activeRow>=0 && activeRow<specs.size()) {
+        const auto id=specs.at(activeRow).id;
+        DraftCompatibility::invalidate(id);
+        (void)DraftCompatibility::installed(id);
+    }
     engineLease.reset();
     stopReply();
     archive.reset();

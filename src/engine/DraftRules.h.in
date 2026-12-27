@@ -1,0 +1,3 @@
+#pragma once
+inline constexpr char draftRules[] = R"rules(@DRAFT_RULES@)rules";
+inline constexpr char draftKey[] = "@DRAFT_KEY@";

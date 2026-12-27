@@ -1,3 +1,4 @@
+#include "models/ModelHealth.h"
 #include "Routes.h"
 #include "Client.h"
 #include "UpdateChecks.h"
@@ -7,6 +8,7 @@
 #include "DownloadProgress.h"
 #include "daemon/Protocol.h"
 #include "engine/Registry.h"
+#include "engine/DraftRuleFeed.h"
 #include "engine/LaunchProfile.h"
 #include "models/Match.h"
 #include <QtNetwork>
@@ -192,6 +194,13 @@ static List draftPackages(const List &models, bool includeUnlinked, const QStrin
     return packages;
 }
 
+static void requireDraftSupport(const Map &row) {
+    if (row.value("compatibility")=="incompatible")
+        fail(3,tr("Unsupported draft for this engine version","当前工具版本不支持该草稿模型")+" · "+
+             row.value("engineVersion").toString()+" · "+row.value("draftQuant").toString()+
+             " ("+row.value("compatibilityReason").toString()+")");
+}
+
 static int checkModels(QStringList args, bool offline, const QString &route) {
     const bool all = args.removeOne("--all");
     const bool draftsOnly = args.removeOne("--draft");
@@ -252,9 +261,15 @@ static int checkModels(QStringList args, bool offline, const QString &route) {
             else try {
                 row["revision"] = remote.value("sha");
                 if (i>=weights.size()) {
-                    const auto change = DraftFiles::changes(local,DraftFiles::corresponding(local,remote));
+                    const auto target=DraftFiles::corresponding(local,remote);
+                    const auto change = DraftFiles::changes(local,target);
                     if (change.isEmpty()) fail(3,tr("Incomplete draft metadata","组件清单不完整"));
                     row.insert(change);
+                    row.insert(DraftFiles::compatibility(target));
+                    if (row.value("compatibility")=="incompatible") {
+                        row["available"]=false;
+                        row["reason"]=tr("Unsupported draft for this engine version","当前工具版本不支持该草稿模型");
+                    }
                 } else {
                     const auto plan = checkedModelPlan(local,variants);
                     row["changedFiles"] = plan.value("names");
@@ -296,11 +311,14 @@ static int updateDraft(const Map &model, QString engine, const QString &route, b
     auto result = DraftFiles::updatePlan(model,remote,choice);
     if (result.isEmpty()) fail(3,tr("Cannot verify draft metadata","无法核实 DFlash2 文件清单，已保留原关联"));
     const auto target = result.take("target").toMap();
+    result.insert(DraftFiles::compatibility(target,result.value("reuse").toBool()));
+    requireDraftSupport(result);
     const auto base = result.take("base").toString();
     const auto revision = target.value("revision").toString();
     result.insert(Map{{"id",id},{"kind","draft"},{"engine",engine},{"file",target.value("sourceFile","model.safetensors")},{"repo",repo},{"revision",revision},
                       {"route",route},{"offline",offline},{"dryRun",dry}});
-    QStringList lines{id+" · DFlash2 · "+repo};
+    QStringList lines{id+" · DFlash2 · "+repo,
+                      engine+" "+result.value("engineVersion").toString()+" · "+result.value("compatibility").toString()};
     if (offline) lines << tr("Using cached metadata","依据离线缓存检查");
     const bool changed = result.value("available").toBool();
     if (!changed) lines << tr("Draft files are up to date.","DFlash2 已是最新版本。");
@@ -325,8 +343,97 @@ static int updateDraft(const Map &model, QString engine, const QString &route, b
     return 0;
 }
 
+Map filePlan(const Map &local,const QString &route,bool offline) {
+    const auto repo=local.value("repo").toString();
+    if (!safeRepo(repo) || local.value("managedExternally").toBool()) fail(4,tr("No managed repository","没有受管仓库"));
+    auto remote=metadata(QUrl(Registry::modelEndpoint+"api/models/"+repo+"?blobs=true"),offline,route,true).object();
+    if (remote["id"].toString()!=repo) fail(1,tr("Unexpected repository","仓库不匹配"));
+    return checkedModelPlan(local,parse(remote.toVariantMap()));
+}
+
+static int maintenance(QString cmd,QStringList args,bool offline,const QString &route) {
+    const auto engine=take(args,"--engine");
+    if (!engine.isEmpty() && !Registry::find(engine)) fail(2,tr("Unknown engine","未知推理工具"));
+    const bool repair=cmd=="repair", bind=cmd=="bind" || cmd=="unlink", change=repair || bind;
+    const bool full=cmd=="verify" && args.removeOne("--sha256");
+    const bool yes=change && args.removeOne("--yes"), dry=change && args.removeOne("--dry-run");
+    const bool detached=repair && args.removeOne("-d");
+    auto file=repair?take(args,"--file"):QString();
+    const auto source=repair?take(args,"--from"):QString();
+    const auto folder=cmd=="bind"?take(args,"--folder"):QString();
+    const auto model=ModelNames().resolve(models(),takeSelector(args));
+    const auto id=idOf(model);
+    if (!args.isEmpty() || (!source.isEmpty() && file.isEmpty())) fail(2,tr("Invalid arguments","参数有误"));
+    if (cmd=="bindings") {
+        table(ModelHealth::bindingsFor(model),{"id","name","engineVersion","format","repo","file","folder","compatibility","ruleSource"});
+        return 0;
+    }
+    if (bind) {
+        if (!Registry::find(engine) || DraftFiles::format(engine).isEmpty() || (cmd=="bind" && !DraftFiles::validFolder(folder)))
+            fail(2,tr("Specify --engine and a valid local folder to bind","请指定推理工具，绑定时需要有效的本地组件目录"));
+        if (!folder.isEmpty()) {
+            const auto pkg=DraftFiles::manifest(folder);
+            if (pkg.value("engine","splash")!=engine) fail(3,tr("Wrong engine","推理工具不匹配"));
+            requireDraftSupport(DraftFiles::compatibility(pkg,true));
+        }
+        auto previous=DraftFiles::binding(model,engine);
+        auto text=id+" · "+engine+" · "+previous+" → "+(folder.isEmpty()?"—":folder)
+             +tr("\nCheck compatibility. Local files are kept.","\n请确认兼容性。保留本地组件文件。");
+        if (!dry && !yes) confirm(text);
+        if (!dry && !ModelHealth::setBinding(model,engine,folder)) fail(3,tr("Busy or invalid component","组件不可用或模型正在使用"));
+        print({{"id",id},{"engine",engine},{"folder",folder},{"dryRun",dry}},text);
+        return 0;
+    }
+    auto report=ModelHealth::report(model,engine,full);
+    if (report.isEmpty()) fail(4,tr("Not managed","非受管模型"));
+    if (!repair) {
+        if (json) print(report,{});
+        else {
+            List rows;
+            for (const auto &v:report["rows"].toList()) {
+                auto f=v.toMap();
+                f["state"]=ModelHealth::label(f["state"].toString(),chinese);
+                if (f.contains("projectorType")) f["state"]=f["state"].toString()+" · "+f["projectorType"].toString();
+                for (auto key:{"actual","size"}) if(f.contains(key)) f[key]=QLocale::c().formattedDataSize(f[key].toLongLong());
+                rows<<f;
+            }
+            table(rows,{"role","state","size","actual","path"});
+        }
+        return report["blocked"].toInt()?4:0;
+    }
+    const auto repo=model["repo"].toString();
+    if (!file.isEmpty() && !file.startsWith(repo+"/")) file=repo+"/"+file;
+    QStringList paths;
+    qint64 bytes=0;
+    for (auto v:report["rows"].toList()) {
+        auto f=v.toMap();
+        QString rel=f["path"].toString();
+        if ((!file.isEmpty() && rel!=file) || (!f["repairable"].toBool() && source.isEmpty())) continue;
+        if (f["role"]!="weight" && f["role"]!="vision") continue;
+        paths<<rel;
+        bytes+=f["size"].toLongLong();
+    }
+    if (paths.isEmpty()) fail(4,tr("No repairable files. Run verify first.","没有可自动修复的文件，请先检查文件状态"));
+    auto text=paths.join("\n")+"\n"+QLocale::c().formattedDataSize(bytes)+" · "+(source.isEmpty()?route:source);
+    Map result{{"id",id},{"paths",paths},{"bytes",bytes},{"route",route},{"source",source},{"dryRun",dry}};
+    if (dry) {print(result,text);return 0;}
+    if (offline && source.isEmpty()) fail(5,tr("Offline mode","离线模式禁止下载"));
+    if (!yes) confirm(text);
+    if (!source.isEmpty()) {
+        if (!ModelHealth::restoreLocal(model,file,source)) fail(3,tr("Hash mismatch or model busy","文件不匹配或模型正在使用"));
+        print(result,text);
+        return 0;
+    }
+    ensureDaemon();
+    auto job=request({{"action","repair"},{"id",id},{"model",Map{{"id",id}}},{"paths",paths},{"proxy",route}});
+    if (detached) print(job,id);
+    else watch(id);
+    return 0;
+}
+
 static int updateModel(QStringList args, bool apply, bool offline, const QString &route) {
     const bool draft = apply && args.removeOne("--draft");
+    const auto only=apply && !draft?take(args,"--file"):QString();
     const auto engine=draft ? take(args,"--engine") : QString();
     const bool dry = apply && args.removeAll("--dry-run");
     const bool yes = apply && args.removeAll("--yes");
@@ -341,10 +448,12 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
     if (!safeRepo(repo) || local.value("managedExternally").toBool())
         fail(4,tr("No managed repository for this model","此模型没有可更新的受管仓库"));
     if (!offline && !json) send(stderr,tr("Checking for model updates…\n","正在检查模型更新…\n").toUtf8());
-    const auto url = QUrl(Registry::modelEndpoint+"api/models/"+repo+"?blobs=true");
-    const auto remote = metadata(url,offline,route,true).object();
-    if (remote["id"].toString()!=repo) fail(1,tr("Unexpected repository","返回的仓库与本地登记不符"));
-    const auto plan = checkedModelPlan(local,parse(remote.toVariantMap()));
+    const auto fullPlan=filePlan(local,route,offline);
+    QStringList selectedNames;
+    if (!only.isEmpty()) selectedNames<< (only.startsWith(repo+"/") ? only.section('/',2):only);
+    const auto plan=ModelHealth::selectFiles(local,fullPlan,selectedNames);
+    if (plan.isEmpty()) fail(4,tr("No matching changed file","没有匹配的更新文件"));
+    if (selectedNames.isEmpty()) selectedNames=plan.value("names").toStringList();
     const auto updated = plan.value("model").toMap();
     const auto names = plan.value("names").toStringList();
     const auto bytes = plan.value("size").toLongLong();
@@ -372,7 +481,7 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
     }
     if (!yes) confirm(text);
     ensureDaemon();
-    Map selected{{"id",id},{"repo",repo},{"revision",revision},{"files",updated.value("files")}};
+    Map selected{{"id",id},{"repo",repo},{"revision",revision},{"files",fullPlan.value("model").toMap().value("files")},{"selectedUpdates",selectedNames}};
     auto queued = request({{"action","update"},{"id",id},{"model",selected},{"proxy",route},{"base",plan.value("base")}});
     if (detached) print(queued,id);
     else watch(id,false,revision);
@@ -457,12 +566,18 @@ static int draftCommand(QStringList args,bool offline,const QString &route) {
             output["items"]=rows;
             print(output,QString());
         }
-        else table(rows,{"repo","engine","file","quant","size","status","compatibility"});
+        else {
+            const auto summary=tr("Sources %1 · Versions %2","可用来源 %1 · 可选版本 %2")
+                .arg(result.value("sourceCount").toInt()).arg(rows.size());
+            send(stderr,(summary+"\n").toUtf8());
+            table(rows,{"repo","engine","engineVersion","file","quant","size","status","compatibility","compatibilityReason","ruleSource"});
+        }
         return 0;
     }
     if (rows.isEmpty()) fail(4,tr("No verifiable draft","未找到可校验的草稿文件"));
     if (rows.size()!=1) fail(3,tr("Ambiguous draft. Specify --file.","多个候选，请用 --file 指定具体文件"));
     auto row=rows.first().toMap();
+    requireDraftSupport(row);
     const auto plan=DraftSources::review(model,row);
     if (plan.isEmpty()) fail(3,"Draft changed");
     const auto id=idOf(model);
@@ -471,7 +586,7 @@ static int draftCommand(QStringList args,bool offline,const QString &route) {
     row["id"]=id;
     row["dryRun"]=dry;
     row["route"]=route;
-    const auto text=id+" · "+engine+" · "+row["repo"].toString()+" / "+row["file"].toString()+"\n"+
+    const auto text=id+" · "+engine+" "+row.value("engineVersion").toString()+" · "+row.value("compatibility").toString()+" · "+row["repo"].toString()+" / "+row["file"].toString()+"\n"+
         tr("Previously linked: ","原关联：")+row["previous"].toString()+"\n"+
         tr("Confirm compatibility. Keep old files.","请确认兼容性，原文件会保留。")+" "+
         QLocale::c().formattedDataSize(row["downloadBytes"].toLongLong())+" · "+route;
@@ -502,6 +617,13 @@ static int executeCatalog(QStringList args, Deployment *deploy = nullptr) {
     }
     const bool offline = args.removeAll("--offline")>0;
     const auto route = takeRoute(args,false);
+    if (!offline && (cmd=="update" || cmd=="check") && (args.contains("--draft") || args.contains("--all")))
+        DraftRuleFeed::refresh(route);
+    if (cmd=="verify" || cmd=="repair") return maintenance(cmd,args,offline,route);
+    if (cmd=="draft" && QStringList{"bindings","bind","unlink"}.contains(args.value(0))) {
+        auto action=args.takeFirst();
+        return maintenance(action,args,offline,route);
+    }
     if (cmd=="draft") return draftCommand(args,offline,route);
     if (cmd=="check" && (args.contains("--all") || args.contains("--draft")))
         return checkModels(args,offline,route);

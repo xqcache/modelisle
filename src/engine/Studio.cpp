@@ -1,4 +1,5 @@
 #include "Studio.h"
+#include "models/ModelHealth.h"
 #include "core/Language.h"
 #include "LaunchProfile.h"
 #include "core/History.h"
@@ -82,6 +83,7 @@ void Studio::syncChat() {
     if (!config.contains("temperature")) session.chatParameters["temperature"] = "auto";
     if (!config.contains("replyLimit")) session.chatParameters["replyLimit"] = "4096";
     session.ready = state == "running" && !changing && !model.isEmpty();
+    session.syncEffort(QString::number(pid));
     session.images = session.ready && config.value("vision").toBool() && !session.visionRejected;
     session.detail = detail;
     session.capability = model + " · " + config.value("maxContext").toString();
@@ -422,10 +424,10 @@ bool Studio::save(Map draft) {
     return true;
 }
 void Studio::launch(Map draft) {
-    const auto folder = current.value("draft").toString();
-    if (engine && engine->id == "splash" && !folder.isEmpty() && draft.value("draftEnabled",true).toBool() &&
-        !Library::draftReady(folder)) {
-        emit message("DFlash2 组件不完整，请修复组件或关闭推测解码");
+    const auto blocker=ModelHealth::blocker(ModelHealth::report(current,draft.value("engine").toString(),false,draft),
+        Language::chinese(settings().value("language").toString()));
+    if (!blocker.isEmpty()) {
+        emit launchFailed(blocker);
         return;
     }
     if (!engine || draft.value("engine") != engine->id || !save(draft))
@@ -450,11 +452,11 @@ void Studio::choose(QString id) {
         return;
     }
     bool restart = state != "off";
-    if (restart && engine && engine->id == "splash") {
-        const auto target = library->find(id);
-        const auto folder = target.value("draft").toString();
-        if (!folder.isEmpty() && profile(target).value("draftEnabled",true).toBool() && !Library::draftReady(folder)) {
-            emit message("目标模型的 DFlash2 组件不完整，已取消切换");
+    if (restart && engine) {
+        const auto problem=ModelHealth::blocker(ModelHealth::report(library->find(id),engine->id),
+            Language::chinese(settings().value("language").toString()));
+        if (!problem.isEmpty()) {
+            emit launchFailed(problem);
             return;
         }
     }

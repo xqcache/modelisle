@@ -1,0 +1,18 @@
+[
+  {
+    "engine": "splash", "versions": ["1.8.1", "1.9.0"],
+    "format": "Safetensors", "architectures": ["DFlash2DraftModel"],
+    "profiles": [{"label": "BF16", "quant_method": "none"}]
+  },
+  {
+    "engine": "splash", "versions": ["1.9.1", "1.9.2"],
+    "format": "Safetensors", "architectures": ["DFlash2DraftModel"],
+    "profiles": [
+      {"label": "BF16", "quant_method": "none"},
+      {"label": "INT4", "quant_method": "fractional_q4", "bits": 4, "group_size": 256, "format": "packed"}
+    ]
+  },
+  {
+    "engine": "llama", "builds": [13000, 13368], "format": "GGUF"
+  }
+]

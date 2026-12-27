@@ -21,6 +21,7 @@ inline Map llama(const QByteArray &body) {
             {"busy",raw.value("requests_processing").toInt() > 0}};
     if (raw.contains("prompt_seconds_total")) out["prefill_wall_ms"] = raw["prompt_seconds_total"].toDouble()*1000.;
     if (raw.contains("tokens_predicted_seconds_total")) out["decode_wall_ms"] = raw["tokens_predicted_seconds_total"].toDouble()*1000.;
+    if (raw.contains("draft_tokens_accepted_total")) out["draft_accepted"]=raw["draft_tokens_accepted_total"];
     if (raw.contains("requests_total")) out["requests"] = raw["requests_total"];
     return out;
 }

@@ -1,4 +1,5 @@
 #include "engine/Studio.h"
+#include "engine/LaunchLog.h"
 #include "Usage.h"
 #include "Counters.h"
 #ifndef Q_OS_WIN
@@ -53,30 +54,47 @@ void Studio::focusLog(QString generation) {
     readLog();
 }
 void Studio::readLog() {
-    auto row = sharedInstance();
+    Map row;
     if (!logGeneration.isEmpty()) {
-        for (const auto &v : background.instances())
+        for (const auto &v:background.instances())
             if (v.toMap().value("generation")==logGeneration) row=v.toMap();
+    } else if (engine && !current.isEmpty() && state=="off") {
+        for (const auto &v:background.instances()) {
+            const auto candidate=v.toMap();
+            if (candidate.value("modelId")!=idOf(current) || candidate.value("engine")!=engine->id) continue;
+            const bool live=candidate.value("state")!="failed";
+            const bool previousLive=row.value("state")!="failed";
+            if (row.isEmpty() || (live!=previousLive ? live :
+                    candidate.value("startedMs").toLongLong()>row.value("startedMs").toLongLong())) row=candidate;
+        }
     }
     QString file;
-    if (QRegularExpression("^[a-f0-9]{16}$").match(idOf(row)).hasMatch())
-        file = path("run/logs/"+idOf(row)+".log");
+    if (!row.isEmpty()) file=LaunchLog::file(idOf(row));
+    else if (engine && logGeneration.isEmpty()) {
+        if (engine->background && background.available() && state=="off" && !current.value("managedExternally").toBool())
+            file=LaunchLog::target(current,config.value("vision",true).toBool()).log(engine->id,LaunchProfile::context(config));
 #ifdef Q_OS_WIN
-    else if (engine) file = inference.backend().log();
+        else file=inference.backend().log();
 #else
-    else if (engine) file = path(engine->log());
+        else if (!engine->background || read(engine->record()).value("key")==idOf(current))
+            file=path(engine->log());
 #endif
-    if (file!=lastLogPath) {
-        lastLogPath=file;
-        lastLogSize=-1;
-        log.clear();
-        emit logChanged();
     }
-    if (file.isEmpty()) return;
+    const QFileInfo info(file);
     QFile f(file);
-    if (!f.open(QIODevice::ReadOnly) || f.size() == lastLogSize)
+    if (file.isEmpty() || !info.isFile() || !f.open(QIODevice::ReadOnly)) {
+        if (!lastLogPath.isEmpty() || !log.isEmpty()) {
+            lastLogPath.clear();
+            lastLogSize=-1;
+            log.clear();
+            emit logChanged();
+        }
         return;
-    lastLogSize = f.size();
+    }
+    if (file==lastLogPath && f.size()==lastLogSize && info.lastModified()==lastLogTime) return;
+    lastLogPath=file;
+    lastLogTime=info.lastModified();
+    lastLogSize=f.size();
     if (f.size() > 200000)
         f.seek(f.size() - 200000);
     log = QString::fromUtf8(f.readAll());

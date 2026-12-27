@@ -7,10 +7,12 @@ ColumnLayout {
     required property var target
     required property bool available
     required property bool opened
-    readonly property var tools: library.draftEngines()
+    property var tools: library.draftEngines()
+    property string preferredEngine: win.engineId
     property int engineIndex: 0
     readonly property var engine: tools[engineIndex] || ({})
     property var groups: []
+    property int versionCount: 0
     property bool loading: false
     property string message: ""
     readonly property string modelId: target.id || ""
@@ -23,13 +25,15 @@ ColumnLayout {
     function search() {
         if (!visible || !modelId) return
         groups = []
+        versionCount = 0
         loading = true
         message = ""
         library.findDraftSources(modelId, engine.id, query.text, Qt.platform.pluginName === "offscreen")
     }
     function reset() {
+        tools = library.draftEngines()
         query.clear()
-        engineIndex = Math.max(0, tools.findIndex(t => t.id === win.engineId))
+        engineIndex = Math.max(0, tools.findIndex(t => t.id === preferredEngine))
         search()
     }
     onModelIdChanged: if (opened) Qt.callLater(reset)
@@ -41,7 +45,8 @@ ColumnLayout {
             search()
             return
         }
-        const prompt = [target.repo + " · " + target.quant, engine.name + " · " + engine.format,
+        if (item.compatibility === "incompatible") return
+        const prompt = [target.repo + " · " + target.quant, [engine.name, item.engineVersion, engine.format, win.draftLabel(item)].filter(Boolean).join(" · "),
                         (item.previous ? item.previous + " → " : "") + item.repo,
                         item.file + " · " + item.revision.slice(0,10),
                         qsTr("请确认模型与工具版本兼容。原组件文件会保留。")].join("\n")
@@ -56,6 +61,11 @@ ColumnLayout {
         function onSourcesFound(id, tool, result) {
             if (!root.opened || id !== root.modelId || tool !== root.engine.id) return
             root.loading = false
+            if (result.ruleSource) {
+                root.tools = root.tools.map(t => t.id === tool ? Object.assign({},t,{
+                    engineVersion: result.engineVersion, ruleSource: result.ruleSource
+                }) : t)
+            }
             const grouped = []
             for (const item of result.items || []) {
                 let g = grouped.find(r => r.repo === item.repo)
@@ -67,6 +77,7 @@ ColumnLayout {
                 else g.files.push(item)
             }
             root.groups = grouped
+            root.versionCount = (result.items || []).length
             root.message = result.error ? qsTr("请检查仓库地址和所选工具") :
                 !grouped.length && result.otherFormats?.length ?
                     qsTr("找到 %1，所选工具需要 %2").arg(result.otherFormats.join(" / ")).arg(root.engine.format) :
@@ -85,7 +96,7 @@ ColumnLayout {
             objectName: "draftEngine"
             Layout.preferredWidth: 232
             Layout.preferredHeight: 34
-            model: root.tools.map(t => t.name + " · " + t.format)
+            model: root.tools.map(t => [t.name, t.engineVersion, t.format].filter(Boolean).join(" · "))
             currentIndex: root.engineIndex
             onActivated: i => {
                 root.engineIndex = i
@@ -112,7 +123,8 @@ ColumnLayout {
     RowLayout {
         BusyIndicator { running: root.loading; visible: running; Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
         LabelText {
-            text: root.loading ? qsTr("正在查找来源…") : qsTr("可用来源") + " · " + root.groups.length
+            objectName: "draftSummary"
+            text: root.loading ? qsTr("正在查找来源…") : qsTr("可用来源 %1 · 可选版本 %2").arg(root.groups.length).arg(root.versionCount)
             font.weight: Font.Medium
         }
         LabelText {
@@ -120,7 +132,8 @@ ColumnLayout {
             color: win.colors.muted
             horizontalAlignment: Text.AlignRight
             text: root.current ? win.ui(root.current.status.phase) + " · " + win.pretty(root.current.status.done)
-                               : root.message || (root.target.family || root.target.repo || "") + " · " + (root.engine.name || "")
+                               : root.message || [root.target.family || root.target.repo, root.engine.name,
+                                    win.ruleLabel(root.engine.ruleSource)].filter(Boolean).join(" · ")
         }
     }
     ListView {
@@ -155,9 +168,19 @@ ColumnLayout {
                     RowLayout {
                         LabelText { Layout.fillWidth: true; text: row.item.repo; font.weight: Font.DemiBold; elide: Text.ElideMiddle }
                         Pill {
-                            visible: row.item.status !== "new" || row.item.compatibility === "unknown"
+                            visible: row.item.status !== "new"
                             text: row.item.status === "installed" ? qsTr("已下载") : row.item.status === "update" ?
-                                  qsTr("可更新") : row.bound ? qsTr("已关联") : qsTr("兼容性未知")
+                                  qsTr("可更新") : qsTr("已关联")
+                        }
+                        Pill {
+                            objectName: "draftCompatibility"
+                            readonly property bool verified: row.item.compatibility === "verified"
+                            readonly property bool candidate: row.item.compatibility === "candidate"
+                            readonly property bool blocked: row.item.compatibility === "incompatible"
+                            readonly property bool supported: row.item.compatibility === "supported"
+                            text: win.draftLabel(row.item)
+                            ink: blocked ? win.colors.danger : verified ? win.colors.positive : supported || candidate ? win.colors.accent : win.colors.warning
+                            color: blocked ? win.colors.dangerBg : verified ? win.colors.positiveBg : supported || candidate ? win.colors.selected : win.colors.warningBg
                         }
                     }
                     LabelText {
@@ -165,7 +188,9 @@ ColumnLayout {
                         font.pixelSize: 12
                         color: win.colors.muted
                         elide: Text.ElideMiddle
-                        text: row.item.format + " · " + win.pretty(row.item.bytes) + " · " + row.item.file
+                        text: (row.item.sameRepo ? qsTr("主模型同仓库") + " · " : "") +
+                              [row.item.format, row.item.draftQuant, win.pretty(row.item.bytes),
+                               row.item.compatibilityReason === "check-local-group-size" ? qsTr("待核对分组大小") : "", row.item.file].filter(Boolean).join(" · ")
                     }
                 }
                 ChoiceBox {
@@ -180,10 +205,11 @@ ColumnLayout {
                 Btn {
                     objectName: "draftAction"
                     kind: row.item.downloadBytes > 0 && row.item.status !== "linked" ? "major" : "soft"
-                    text: row.item.status === "linked" ? qsTr("检查更新") : row.item.status === "update" ?
+                    text: row.item.status === "linked" ? qsTr("检查更新") :
+                          row.item.compatibility === "incompatible" ? qsTr("版本不兼容") : row.item.status === "update" ?
                           qsTr("更新并关联") : row.item.status === "installed" ? qsTr("关联本地文件") : qsTr("下载并关联")
                     tip: row.item.file + " · " + row.item.revision
-                    enabled: row.item.status === "linked" || root.canBind
+                    enabled: row.item.status === "linked" || (root.canBind && row.item.compatibility !== "incompatible")
                     onClicked: root.review(row.item)
                 }
             }

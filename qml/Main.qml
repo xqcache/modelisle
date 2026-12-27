@@ -6,8 +6,8 @@ import "dialogs"
 
 ApplicationWindow {
     id: win
-    width: 1260
-    height: 800
+    width: Math.min(1440, Screen.desktopAvailableWidth - 48)
+    height: Math.min(900, Screen.desktopAvailableHeight - 48)
     minimumWidth: 1060
     minimumHeight: 710
     visible: true
@@ -32,6 +32,69 @@ ApplicationWindow {
     palette.toolTipBase: colors.panel
     palette.toolTipText: colors.text
     property int page: 0
+    property string focusModel: ""
+    property int healthEpoch: 0
+    function reportFor(m) {
+        if (!m?.id || m.managedExternally) return ({rows:[], issues:0, blocked:0, repair:[]})
+        const current = m.id === studio.current.id
+        return library.health(m.id, engineId, current ? launchDraft || {} : {})
+    }
+    readonly property var startup: {
+        const stamp = healthEpoch
+        return reportFor(studio.current)
+    }
+    readonly property bool blocked: off && !activeInstance && !!startup.blocked
+    function openStatus() {
+        focusModel = studio.current.id
+        showDrafts = false
+        page = 3
+    }
+    Connections {
+        target: library
+        function onChanged() { win.healthEpoch++ }
+        function onDraftsChanged() { win.healthEpoch++ }
+    }
+    Timer {
+        interval: 5000
+        running: win.visible && !win.imageMode && (win.page === 0 || win.page === 3)
+        repeat: true
+        onTriggered: win.healthEpoch++
+    }
+    function ruleLabel(source) {
+        return ({manifest:qsTr("工具声明"),probe:qsTr("本机探测"),signed:qsTr("签名规则"),
+                 builtin:qsTr("内置规则")})[source] || qsTr("兼容性未知")
+    }
+    function draftLabel(item) {
+        switch (item.compatibility) {
+        case "verified": return qsTr("已验证兼容")
+        case "supported": return qsTr("格式支持")
+        case "incompatible": return item.compatibilityReason === "architecture" ? qsTr("架构不支持") :
+            item.compatibilityReason === "quantization" ? qsTr("量化不支持") : qsTr("版本不兼容")
+        case "candidate": return qsTr("候选匹配")
+        default: return qsTr("兼容性未知")
+        }
+    }
+    function stateName(s) {
+        return ({missing:qsTr("文件缺失"), unreadable:qsTr("无法读取"), invalid:qsTr("路径无效"),
+            manifest:qsTr("清单不全"), size:qsTr("大小不符"), hash:qsTr("校验失败"),
+            incompatible:qsTr("版本不兼容"), unsupported:qsTr("投影不兼容"), engine:qsTr("未安装"), installed:qsTr("已安装"), present:qsTr("未校验"), verified:qsTr("校验通过")})[s] || s
+    }
+    function roleName(s) {
+        return ({weight:qsTr("主模型权重"),vision:qsTr("视觉投影"),draft:qsTr("DFlash2 草稿模型"),engine:qsTr("推理工具")})[s] || s
+    }
+    function fileReason(f) {
+        if (f.state === "unsupported") return qsTr("当前工具不支持 %1").arg(f.projectorType) + " · " + stateName(f.integrity)
+        if (f.state === "hash") return (f.actual ? pretty(f.actual) + " · " : "") + qsTr("SHA-256 与安装清单不符")
+        if (f.state === "size") return qsTr("实际 %1 · 预期 %2").arg(pretty(f.actual)).arg(pretty(f.size))
+        if (f.state === "missing" && f.size) return qsTr("未找到文件 · 预期 %1").arg(pretty(f.size))
+        if (f.state === "engine") return qsTr("请前往推理工具安装")
+        return f.size ? pretty(f.size) : stateName(f.state)
+    }
+    function issue(f) { return !["installed","verified","present"].includes(f.state) }
+    function stateColor(f) {
+        return f.state === "present" ? colors.muted : !issue(f) ? colors.positive :
+            ["hash","size"].includes(f.state) ? colors.warning : colors.danger
+    }
     property bool showDrafts: false
     readonly property var pictures: studio.pictures
     property bool imageMode: false
@@ -67,6 +130,17 @@ ApplicationWindow {
     property bool showServiceChat: false
     property string logToken: ""
     onLogTokenChanged: studio.focusLog(logToken)
+    function showLog(token) {
+        page = 2
+        logToken = token || ""
+        studio.focusLog(logToken)
+    }
+    function textDraft() {
+        if (!startup.canDisableVision || !off || activeInstance) return
+        edit("vision", false)
+        page = 0
+        msg(qsTr("已在启动参数中关闭图片输入，保存或启动后生效。"))
+    }
     readonly property string defaultChat: activeInstance?.state === "ready" ? activeInstance.generation : ""
     function followModel() {
         if (showServiceChat || studio.services.generating || studio.chat.generating || studio.documents.busy) return
@@ -77,6 +151,15 @@ ApplicationWindow {
     onShowServiceChatChanged: Qt.callLater(followModel)
     Connections {
         target: studio.services
+        function onStartFailed(instance) {
+            win.healthEpoch++
+            const msg = instance.projectorType ?
+                qsTr("%1 不支持该视觉投影").arg(instance.engine) + "\n" + instance.projectorFile +
+                "\nunknown projector type: " + instance.projectorType :
+                qsTr("推理工具在启动时退出，请查看本次运行日志。")
+            win.ask(qsTr("无法启动服务"), instance.model + "  ·  " + instance.engine + "\n" + msg +
+                "\n\n" + instance.id + ".log", qsTr("查看日志"), () => win.showLog(instance.generation))
+        }
         function onResponseChanged() { if (!studio.services.generating) Qt.callLater(win.followModel) }
         function onServicesChanged() {
             if (win.logToken && !studio.services.instances.some(m => m.generation === win.logToken))
@@ -150,6 +233,9 @@ ApplicationWindow {
         const tenths = Math.round(seconds * 10)
         return (tenths >= 600 ? Math.floor(tenths / 600) + qsTr(" 分 ") : "") +
                (tenths % 600 / 10).toFixed(1) + qsTr(" 秒")
+    }
+    function searchDrafts(target, tool) {
+        modelFiles.show(target, tool)
     }
     function showModelFiles(target) {
         if (imageMode) page = 4
@@ -278,7 +364,7 @@ ApplicationWindow {
     }
     function downloadSpeed(bytes) { return downloadSize(bytes) + "/s"; }
     function pretty(n) {
-        return n === undefined || n === null ? "—" : (Number(n) / 1073741824).toFixed(2) + " GiB";
+        return n === undefined || n === null ? "—" : n > 0 && n < 1073741824 ? downloadSize(n) : (Number(n) / 1073741824).toFixed(2) + " GiB";
     }
     // Only pass application status text here, never user or model content.
     function ui(s) { return s ? qsTranslate("Status", String(s)) : "" }
@@ -374,6 +460,7 @@ ApplicationWindow {
                 Qt.callLater(win.finishExit);
         }
         function onLaunchFailed(reason) {
+            win.healthEpoch++
             launchError.show(reason);
         }
         function onMessage(text) {
@@ -479,7 +566,7 @@ ApplicationWindow {
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        width: win.width < 1160 ? 177 : 199
+        width: win.width < 1160 ? 177 : win.width < 1360 ? 199 : 218
         gradient: Gradient {
             GradientStop {
                 position: 0
@@ -670,7 +757,7 @@ ApplicationWindow {
                 RowLayout {
                     visible: win.page < 3 && !(win.page === 0 && win.imageMode)
                     spacing: 10
-                    property color stateTint: win.ready || (win.off && win.runningInstances) ? win.colors.positive : win.off ? win.colors.muted : studio.state === "waiting" ? win.colors.warning : win.colors.accent
+                    property color stateTint: win.blocked ? win.colors.danger : win.ready || (win.off && win.runningInstances) ? win.colors.positive : win.off ? win.colors.muted : studio.state === "waiting" ? win.colors.warning : win.colors.accent
                     Equalizer {
                         ink: parent.stateTint
                     }
@@ -678,7 +765,7 @@ ApplicationWindow {
                         text: ({
                                 running: qsTr("运行中"),
                                 starting: qsTr("加载中"),
-                                off: win.activeInstance ? ({starting:qsTr("加载中"), ready:qsTr("运行中"), stopping:qsTr("停止中"), unauthorized:qsTr("认证失败")})[win.activeInstance.state] :
+                                off: win.blocked ? qsTr("无法启动") : win.activeInstance ? ({starting:qsTr("加载中"), ready:qsTr("运行中"), stopping:qsTr("停止中"), unauthorized:qsTr("认证失败")})[win.activeInstance.state] :
                                      win.runningInstances ? qsTr("当前已停止 · 其他运行中 ") + win.runningInstances : qsTr("已停止"),
                                 waiting: qsTr("等待内存"),
                                 stopping: qsTr("停止中"),
@@ -722,7 +809,7 @@ ApplicationWindow {
                         text: win.off ? qsTr("启动服务") : studio.state === "starting" || studio.state === "waiting" ? qsTr("取消启动") : qsTr("停止")
                         kind: win.off ? "major" : "danger"
                         glyph: win.off ? "play" : "stop"
-                        enabled: !studio.services.busy && studio.canPower && ((win.off && win.windows) ||
+                        enabled: !win.blocked && !studio.services.busy && studio.canPower && ((win.off && win.windows) ||
                                   (!win.currentToolBusy && !!win.options && (win.has || !win.off)))
                         onClicked: {
                             if (!win.off)
@@ -768,7 +855,7 @@ ApplicationWindow {
                 }
                 Btn {
                     visible: win.page === 4
-                    text: qsTr("更新与组件")
+                    text: win.imageMode ? qsTr("更新与组件") : qsTr("搜索草稿模型")
                     objectName: "manageModelFiles"
                     onClicked: win.showModelFiles(win.imageMode ? win.pictures.settings.selected : studio.current.id)
                 }

@@ -1,9 +1,12 @@
+#include "models/ModelHealth.h"
+#include "core/Language.h"
 #include "Instances.h"
 #include "Telemetry.h"
 #include "monitor/Counters.h"
 #include "energy/Power.h"
-#include "engine/LaunchProfile.h"
+#include "engine/LaunchLog.h"
 #include "models/DraftFiles.h"
+#include "models/DraftSources.h"
 #if defined(Q_OS_MACOS)
 #include <libproc.h>
 #elif defined(Q_OS_WIN)
@@ -47,11 +50,7 @@ struct Launch {
     QStringList args;
 };
 Launch llamaServer(const QString &file, const QString &vision, const Map &info, const Map &settings) {
-    auto server = path(Registry::find("llama")->directory() + "/llama-server");
-#ifdef Q_OS_WIN
-    server += ".exe";
-#endif
-    if (!QFileInfo(server).isExecutable()) server = QStandardPaths::findExecutable("llama-server");
+    const auto server = LaunchProfile::llamaServerPath();
     QStringList args{"--host","127.0.0.1","--port",info["port"].toString(),"--model",file,
                      "--alias",info["model"].toString(),"--ctx-size",info["context"].toString(),
                      "--parallel","1","--metrics"};
@@ -149,7 +148,7 @@ Map Instances::launch(const Map &req) {
     auto adapter = adapters.value(engine);
     if (!adapter) return error(4,"No daemon adapter for requested engine");
     auto model = req.value("model").toString();
-    QString weights, vision, modelId;
+    QString weights, vision, modelId, draftEvidence;
     Map saved;
     qint64 bytes = 0;
     int count = 0;
@@ -186,6 +185,8 @@ Map Instances::launch(const Map &req) {
             if (!draft.isEmpty() && saved.value("draftEnabled",true).toBool() && !DraftFiles::validFolder(draft))
                 return error(4,"Invalid draft component");
         } else if (isXiaomiOcr(selected)) saved["ocr"]=true;
+        const auto problem=ModelHealth::blocker(ModelHealth::report(selected,engine,false,saved),Language::chinese(settings().value("language").toString()));
+        if (!problem.isEmpty()) return error(4,problem);
         saved.remove("draftPath");
         if (engine=="llama" && !DraftFiles::binding(selected,engine).isEmpty()) {
             const auto draft=DraftFiles::ggufPath(selected);
@@ -193,6 +194,8 @@ Map Instances::launch(const Map &req) {
             saved["draftPath"]=draft;
             bytes+=QFileInfo(draft).size();
         }
+        if (!DraftFiles::binding(selected,engine).isEmpty() && (engine!="splash" || saved.value("draftEnabled",true).toBool()))
+            draftEvidence=DraftSources::evidenceKey(selected,engine);
         model = (engine=="splash" ? selected.value("alias") : saved.value("modelId",selected.value("alias"))).toString();
         if (model.isEmpty()) model = idOf(selected);
         for (const auto &part : selected.value("files").toList()) {
@@ -220,7 +223,7 @@ Map Instances::launch(const Map &req) {
     if (engine=="splash" && ctx%1024) return error(2,"Splash context must be a multiple of 1024");
     const int port = req.value("port",0).toInt();
     if (ctx < 512 || ctx > 1048576 || (port && (port < 1024 || port > 65535))) return error(2,"Invalid port or context");
-    auto id = digest(engine + "\n" + weights + "\n" + vision + "\n" + QString::number(ctx)).left(16);
+    auto id = LaunchLog::instanceId(engine,weights,vision,ctx);
     const bool temporary = req.value("temporary").toBool();
     if (jobs.contains(id) && jobs[id].child) {
         auto &job = jobs[id];
@@ -290,7 +293,16 @@ Map Instances::launch(const Map &req) {
     p->setWorkingDirectory(engine=="splash" ? path(Registry::find(engine)->directory()) : home());
     p->setStandardInputFile(QProcess::nullDevice());
     p->setProcessChannelMode(QProcess::MergedChannels);
-    p->setStandardOutputFile(path("run/logs/"+id+".log"));
+    const auto log=LaunchLog::file(id);
+    QSaveFile header(log);
+    const auto metadata=QJsonDocument::fromVariant(Map{{"modelId",info["modelId"]},{"engine",engine},
+        {"weight",weights},{"projector",vision},{"context",ctx},{"startedMs",info["startedMs"]}}).toJson(QJsonDocument::Compact);
+    if (log.isEmpty() || !header.open(QIODevice::WriteOnly) ||
+        header.write("ModelIsle "+metadata+"\n")<0 || !header.commit()) {
+        p->deleteLater();
+        return error(1,"Cannot create instance log");
+    }
+    p->setStandardOutputFile(log,QIODevice::Append);
     test.close();
     p->start(launch.program,launch.args);
     if (!p->waitForStarted(2500)) {
@@ -298,10 +310,10 @@ Map Instances::launch(const Map &req) {
         return error(1,"Engine failed to start");
     }
     auto &job = jobs[id];
-    job = {p,info,{},bytes,false,lease,engineLease,leaseKey};
+    job = {p,info,{},bytes,false,lease,engineLease,leaseKey,draftEvidence};
     job.telemetry=QSharedPointer<Telemetry>::create(job.info,p->processId());
     job.activity.start();
-    connect(p,&QProcess::finished,this,[this,id,p] {
+    connect(p,&QProcess::finished,this,[this,id,p,vision,log] {
         auto &j = jobs[id];
         if (j.child!=p) return;
         j.telemetry.clear();
@@ -311,6 +323,11 @@ Map Instances::launch(const Map &req) {
             j.lease.clear();
             j.engineLease.clear();
             j.info["state"] = "failed";
+            const auto type=LaunchLog::rejectedProjector(j.info.value("engine").toString(),log,vision);
+            if (!type.isEmpty()) {
+                j.info["projectorType"]=type;
+                j.info["projectorFile"]=QFileInfo(vision).fileName();
+            }
         }
         p->deleteLater();
     });
@@ -394,6 +411,7 @@ void Instances::tick(bool imageActive) {
                 for (const auto &v : models)
                     if (v.toObject()["id"].toString()==j.info["model"].toString()) j.info["state"]="ready";
             } else counters=Counters::llama(body);
+            if (j.info["state"]=="ready") DraftSources::recordAcceptance(j.draftEvidence,counters);
             j.telemetry->sample(j.info,counters,active==1,watts);
         });
     }

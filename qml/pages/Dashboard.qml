@@ -11,10 +11,16 @@ Flickable {
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     ScrollBar.vertical: ScrollBar {}
+    ServicePanel {
+        id: services
+        visible: studio.services.available || studio.services.instances.length > 0 || studio.services.gatewayPort > 0
+    }
+    PowerStrip { id: power }
     ColumnLayout {
         id: dash
+        readonly property bool servicesBelow: win.blocked && !studio.services.instances.length && !studio.services.gatewayPort
         width: viewport.width
-        height: Math.max(viewport.height, (win.compact ? 543 : 612) + (services.visible ? services.implicitHeight + spacing : 0))
+        height: Math.max(viewport.height, (win.compact ? 543 : 612) + (launchCheck.visible ? launchCheck.implicitHeight + spacing : 0) + (studio.services.available || studio.services.instances.length > 0 || studio.services.gatewayPort > 0 ? services.implicitHeight + spacing : 0) + (win.blocked ? 130 : 0))
         readonly property string endpoint: win.activeInstance ? "http://127.0.0.1:" + win.activeInstance.port + "/v1" : studio.apiAddress
         CacheDialog {
             id: cacheDialog
@@ -86,7 +92,8 @@ Flickable {
                 anchors.fill: parent
                 anchors.margins: 20
                 spacing: 19
-                Avatar {
+                ModelIcon {
+                    name: dash.m.family || ""
                     side: win.compact ? 62 : 75
                 }
                 ColumnLayout {
@@ -97,7 +104,7 @@ Flickable {
                             font.pixelSize: win.width < 1150 ? 20 : 23
                             font.weight: Font.DemiBold
                             text: dash.m.family || qsTr("尚未添加模型")
-                            Layout.maximumWidth: 310
+                            Layout.maximumWidth: Math.max(310,dash.width - 550)
                         }
                         Pill {
                             text: dash.m.quant || ""
@@ -114,10 +121,10 @@ Flickable {
                         Layout.fillWidth: true
                         font.pixelSize: 13
                         color: win.colors.muted
-                        text: win.has ? (dash.m.repo || "").split("/")[0] + "　·　" + (win.engine.name || qsTr("未接入的工具")) + "　·　" + win.ui(studio.visionStatus) : qsTr("请先选择或添加模型")
+                        text: win.has ? (dash.m.repo || "").split("/")[0] + "　·　" + (win.engine.name || qsTr("未接入的工具")) + "　·　" + (win.blocked && win.startup.projectorType ? qsTr("投影不兼容") : win.launchDraft.vision === false && win.off && !win.activeInstance ? qsTr("纯文本") : win.ui(studio.visionStatus)) + (win.startup.draft ? "  ·  " + qsTr("DFlash2 已启用") : "") : qsTr("请先选择或添加模型")
                     }
                     RowLayout {
-                        visible: win.has
+                        visible: win.has && !win.blocked
                         spacing: 4
                         LabelText {
                             font.pixelSize: 13
@@ -148,12 +155,13 @@ Flickable {
                 }
             }
         }
-        ServicePanel {
-            id: services
+        LaunchCheck { id: launchCheck }
+        LayoutItemProxy {
+            target: services
+            visible: !dash.servicesBelow && (studio.services.available || studio.services.instances.length > 0 || studio.services.gatewayPort > 0)
             Layout.fillWidth: true
-            Layout.minimumHeight: implicitHeight
-            Layout.maximumHeight: implicitHeight
-            visible: studio.services.available || studio.services.instances.length > 0 || studio.services.gatewayPort > 0
+            Layout.minimumHeight: services.implicitHeight
+            Layout.maximumHeight: services.implicitHeight
         }
         RowLayout {
             Layout.fillWidth: true
@@ -163,10 +171,11 @@ Flickable {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: win.gap
-                PowerStrip { Layout.fillWidth: true }
+                LayoutItemProxy { target: power; visible: !win.blocked; Layout.fillWidth: true }
                 Performance {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
+                    Layout.minimumHeight: win.blocked ? 315 : 0
                     Layout.preferredHeight: 324
                 }
                 Card {
@@ -324,6 +333,14 @@ Flickable {
                 }
             }
         }
+        LayoutItemProxy { target: power; visible: win.blocked; Layout.fillWidth: true }
+        LayoutItemProxy {
+            target: services
+            visible: dash.servicesBelow && studio.services.available
+            Layout.fillWidth: true
+            Layout.minimumHeight: services.implicitHeight
+            Layout.maximumHeight: services.implicitHeight
+        }
         Popup {
             id: picker
             parent: Overlay.overlay
@@ -355,7 +372,8 @@ Flickable {
                         width: ListView.view.width
                         height: 64
                         contentItem: RowLayout {
-                            Avatar {
+                            ModelIcon {
+                    name: dash.m.family || ""
                                 side: 40
                             }
                             ColumnLayout {

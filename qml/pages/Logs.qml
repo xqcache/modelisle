@@ -12,7 +12,8 @@ Card {
             ChoiceBox {
                 visible: studio.services.instances.length > 0
                 Layout.preferredWidth: 185
-                model: [qsTr("当前模型")].concat(studio.services.instances.map(m => m.engine + " · :" + m.port))
+                model: [qsTr("当前模型")].concat(studio.services.instances.map(m =>
+                    m.engine + " · " + (m.state === "failed" ? qsTr("启动失败") : ":" + m.port) + " · " + m.model))
                 currentIndex: 1 + studio.services.instances.findIndex(m => m.generation === win.logToken)
                 onActivated: index => win.logToken = index ? studio.services.instances[index - 1].generation : ""
             }
@@ -47,6 +48,18 @@ Card {
                 onClicked: studio.reveal("logs")
             }
         }
+        LabelText {
+            Layout.fillWidth: true
+            visible: !!studio.logFile
+            text: {
+                const row = studio.services.instances.find(m => m.generation === win.logToken)
+                return [row ? row.model : studio.current.repo || studio.current.id,
+                        row ? row.engine : win.engine.name, studio.logFile].filter(Boolean).join("   ·   ")
+            }
+            font.pixelSize: 13
+            color: win.colors.secondary
+            elide: Text.ElideMiddle
+        }
         Rule {}
         ListView {
             id: list
@@ -56,7 +69,7 @@ Card {
             spacing: 10
             model: {
                 let stamp = studio.log;
-                return studio.lines(query.text, filter.value);
+                return studio.lines(query.text, studio.viewSettings.logWarningsOnly ? "警告与错误" : "");
             }
             onCountChanged: if (follow.value)
                 Qt.callLater(positionViewAtEnd)

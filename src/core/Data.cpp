@@ -460,9 +460,9 @@ Map modelUpdate(const Map &local, const List &variants) {
             const auto current = matched.value(rel);
             files << current;
             const auto size = current.value("size").toLongLong();
-            const QFileInfo disk(path("models/"+rel));
-            if (old.value("sha256")!=current.value("sha256") || old.value("size").toLongLong()!=size ||
-                !disk.isFile() || disk.size()!=size) {
+            // Missing or damaged local files are repaired against the pinned revision.
+            // Only differences in the upstream payload count as updates.
+            if (old.value("sha256")!=current.value("sha256") || old.value("size").toLongLong()!=size) {
                 names << rel.section('/',2);
                 bytes += size;
             }

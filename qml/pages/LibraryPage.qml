@@ -7,6 +7,12 @@ ColumnLayout {
     id: libPage
     spacing: win.gap
     property string selection: studio.current.id || ""
+    Component.onCompleted: {
+        if (win.focusModel) {
+            selection = win.focusModel
+            win.focusModel = ""
+        }
+    }
     property var filtered: library.models.filter(x => (x.repo + " " + x.quant + " " + x.family).toLowerCase().includes(keyword.text.trim().toLowerCase()))
     property var item: filtered.find(x => x.id === selection) || filtered[0] || ({})
     property bool inUse: !win.off && item.id === studio.current.id
@@ -48,7 +54,7 @@ ColumnLayout {
         spacing: win.gap
         Card {
             Layout.fillHeight: true
-            Layout.preferredWidth: Math.max(290, libPage.width * .34)
+            Layout.preferredWidth: Math.max(273, libPage.width * .26)
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 13
@@ -57,7 +63,7 @@ ColumnLayout {
                     Layout.leftMargin: 5
                     Layout.rightMargin: 6
                     PanelTitle {
-                        text: qsTr("已安装")
+                        text: qsTr("模型列表")
                         Layout.fillWidth: true
                     }
                     LabelText {
@@ -79,15 +85,16 @@ ColumnLayout {
                         required property var modelData
                         property bool selected: libPage.item.id === modelData.id
                         width: localList.width
-                        height: 100
+                        height: 111
                         radius: 10
                         color: selected ? win.colors.selected : hover.hovered ? win.colors.hover : win.colors.panel
-                        border.color: selected ? win.colors.strongBorder : "transparent"
+                        border.color: selected ? win.colors.focus : "transparent"
                         RowLayout {
                             anchors.fill: parent
                             anchors.margins: 12
                             spacing: 10
-                            Avatar {
+                            ModelIcon {
+                                name: entry.modelData.family || ""
                                 side: 39
                                 Layout.alignment: Qt.AlignTop
                             }
@@ -110,10 +117,16 @@ ColumnLayout {
                                         text: entry.modelData.quant
                                     }
                                     Pill {
-                                        visible: studio.current.id === entry.modelData.id
-                                        text: win.off ? qsTr("已选中") : win.ready ? qsTr("运行中") : qsTr("使用中")
-                                        color: win.colors.positiveBg
-                                        ink: win.colors.positive
+                                        readonly property int issues: {
+                                            const stamp = win.healthEpoch
+                                            return win.reportFor(entry.modelData).issues || 0
+                                        }
+                                        readonly property int updates: library.updates[entry.modelData.id]?.names?.length || 0
+                                        visible: !!issues || !!updates || studio.current.id === entry.modelData.id
+                                        text: issues ? qsTr("%1 项异常").arg(issues) : updates ? qsTr("%1 项更新").arg(updates) :
+                                              win.off ? qsTr("已选中") : win.ready ? qsTr("运行中") : qsTr("使用中")
+                                        color: issues ? win.colors.dangerBg : updates ? win.colors.warningBg : win.colors.positiveBg
+                                        ink: issues ? win.colors.danger : updates ? win.colors.warning : win.colors.positive
                                     }
                                 }
                             }
@@ -126,6 +139,17 @@ ColumnLayout {
                             onTapped: libPage.selection = entry.modelData.id
                         }
                     }
+                }
+                Rule {}
+                RowLayout {
+                    Layout.margins: 6
+                    Glyph { glyph:"folder" }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        LabelText { text: qsTr("当前工作区"); color:win.colors.muted; font.pixelSize:13 }
+                        LabelText { Layout.fillWidth: true; text: studio.base; elide:Text.ElideMiddle }
+                    }
+                    Btn { kind:"icon"; glyph:"external"; onClicked:Qt.openUrlExternally(studio.homeUrl) }
                 }
             }
         }
@@ -143,88 +167,13 @@ ColumnLayout {
                 anchors.margins: 20
                 spacing: 12
                 visible: !!libPage.item.id
-                RowLayout {
-                    PanelTitle {
-                        text: libPage.item.family || ""
-                        font.pixelSize: 19
-                        Layout.fillWidth: true
-                    }
-                    Pill {
-                        text: libPage.item.quant || ""
-                    }
-                    Btn {
-                        text: qsTr("更新与组件")
-                        kind: "soft"
-                        visible: !libPage.item.managedExternally
-                        enabled: libPage.openActions
-                        onClicked: win.showModelFiles(libPage.item.id)
-                    }
-                }
-                LabelText {
-                    Layout.fillWidth: true
-                    text: libPage.item.repo || ""
-                    font.pixelSize: 13
-                    color: win.colors.accent
-                }
-                Rule {}
-                RowLayout {
-                    PanelTitle {
-                        text: qsTr("文件与组件")
-                        Layout.fillWidth: true
-                        font.pixelSize: 14
-                    }
-                    Btn {
-                        text: qsTr("校验 SHA-256")
-                        kind: "link"
-                        visible: !libPage.item.managedExternally
-                        enabled: libPage.openActions
-                        onClicked: library.verify(libPage.item.id)
-                    }
-                }
-                ListView {
-                    id: files
+                ModelDetail {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    clip: true
-                    model: libPage.item.files || []
-                    ScrollBar.vertical: ScrollBar {}
-                    delegate: Item {
-                        id: part
-                        required property var modelData
-                        required property int index
-                        width: files.width
-                        height: 67
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.topMargin: 7
-                            anchors.bottomMargin: 6
-                            spacing: 4
-                            RowLayout {
-                                LabelText {
-                                    Layout.fillWidth: true
-                                    font.weight: Font.Medium
-                                    text: part.modelData.role === "vision" ? qsTr("视觉投影") : qsTr("权重分片 ") + (part.index + 1)
-                                }
-                                LabelText {
-                                    text: win.pretty(part.modelData.size)
-                                    font.pixelSize: 13
-                                }
-                            }
-                            LabelText {
-                                Layout.fillWidth: true
-                                text: (part.modelData.path || "").split("/").pop()
-                                elide: Text.ElideMiddle
-                                color: win.colors.muted
-                                font.pixelSize: 12
-                            }
-                            Rule {}
-                        }
-                    }
+                    modelInfo: libPage.item
+                    available: libPage.openActions && !libPage.inUse && !library.submitting
                 }
-                LabelText { visible: !!libPage.item.draft || Object.keys(libPage.item.draftBindings || {}).length > 0; text: qsTr("DFlash2 · 已关联") }
-                Hint {
-                    text: libPage.item.managedExternally ? qsTr("从本机路径引用模型及组件，文件由现有工具管理。") : library.busy ? win.ui(library.notice) : libPage.inUse ? qsTr("当前模型正在使用中，停止服务后可更新或删除。") : qsTr("按分片核对版本，删除时保留共享文件。")
-                }
+                Rule {}
                 RowLayout {
                     Btn {
                         text: qsTr("删除模型")

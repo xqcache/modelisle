@@ -413,8 +413,8 @@ class DownloadTest : public QObject {
         QVERIFY(write("config/settings.json",{{"models",path("models")}}));
         QVERIFY(write("config/models.json",{{"models",List{one,two}}}));
         Library lib;
-        const QString file="draft-Q8_0.gguf";
-        const Map meta{{"id","vendor/Base-8B-DFlash2"},{"sha",QString(40,'a')},
+        const QString file="dflash-Base-8B-Q8_0.gguf";
+        const Map meta{{"id","vendor/Base-8B-GGUF"},{"sha",QString(40,'a')},
                        {"siblings",List{Map{{"rfilename",file},{"size",4},{"lfs",Map{{"sha256",digest("stub")}}}}}}};
         const Map choice{{"engine","llama"},{"file",file}};
         const auto plan=DraftFiles::updatePlan(one,meta,choice);
@@ -438,6 +438,34 @@ class DownloadTest : public QObject {
         QVERIFY(lib.enqueueDraftUpdate("two",meta,reuse["base"].toString(),"direct",choice));
         QTRY_VERIFY(!lib.transfer.busy());
         QCOMPARE(DraftFiles::binding(lib.find("two"),"llama"),folder);
+
+        // Stage tiny, complete payloads locally. Only the chosen binding may
+        // move, and only after the new revision passes its integrity check.
+        auto remote=meta;
+        remote["sha"]=QString(40,'c');
+        remote["siblings"]=List{Map{{"rfilename",file},{"size",4},{"lfs",Map{{"sha256",digest("next")}}}}};
+        const auto update=DraftFiles::updatePlan(lib.find("one"),remote,choice);
+        QVERIFY(update.value("available").toBool());
+        const auto target=update.value("target").toMap();
+        const auto nextUrl=target["files"].toList().first().toMap()["url"].toString();
+        QFile nextPart(path("cache/downloads/"+digest(nextUrl)+".part"));
+        for (const QByteArray data:{QByteArray("oops"),QByteArray("next")}) {
+            QVERIFY(nextPart.open(QIODevice::WriteOnly));
+            QCOMPARE(nextPart.write(data),4);
+            nextPart.close();
+            QVERIFY(lib.enqueueDraftUpdate("one",remote,update["base"].toString(),"direct",choice));
+            if (data=="oops") {
+                QTRY_COMPARE(lib.transfer.status()["phase"].toString(),QString("失败"));
+                QCOMPARE(DraftFiles::binding(lib.find("one"),"llama"),folder);
+                lib.transfer.cancel();
+            } else {
+                QTRY_VERIFY_WITH_TIMEOUT(!lib.transfer.busy(),5000);
+                QVERIFY(target["folder"].toString()!=folder);
+                QCOMPARE(DraftFiles::binding(lib.find("one"),"llama"),target["folder"].toString());
+            }
+            QCOMPARE(DraftFiles::binding(lib.find("two"),"llama"),folder);
+            QCOMPARE(lib.find("one")["draft"],legacy);
+        }
         lib.unlinkDraft("one","llama");
         QCOMPARE(lib.find("one")["draft"],legacy);
         QVERIFY(DraftFiles::binding(lib.find("one"),"llama").isEmpty());

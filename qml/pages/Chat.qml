@@ -7,16 +7,48 @@ import "../components"
 ColumnLayout {
     id: chat
     objectName: "localChat"
-    readonly property var inference: studio.services.selection ? studio.services : studio.chat
+    property var inference: studio.services.selection ? studio.services : studio.chat
     onInferenceChanged: {
         attachment = ""
         preview = ""
-        if (response && inference) response.refresh()
+        if (timeline && inference) resetView()
     }
-    property bool markdown: true
+    readonly property var running: studio.services.instances.filter(m => m.state === "ready")
+    readonly property var selected: running.find(m => m.generation === studio.services.selection)
+    function nameFor(m) {
+        return library.models.find(v => v.id === m.modelId)?.family || m.model
+    }
+    readonly property string modelName: selected ? nameFor(selected) : studio.current.family || studio.profile.modelId || qsTr("选择模型")
+    readonly property string engineName: selected ? toolsManager.engines.find(t => t.id === selected.engine)?.name || selected.engine : win.engine.name || ""
+    property var snapshot: ({})
+    function refresh() {
+        if (inference) snapshot = inference.currentTurn()
+    }
+    function resetView() {
+        timeline.latest()
+        refreshTurn()
+    }
+    function refreshTurn() {
+        renderTimer.stop()
+        refresh()
+        live.expanded = true
+        live.markdown = true
+        Qt.callLater(timeline.syncBottom)
+    }
+    function reuse(text) {
+        if (prompt.text && prompt.text !== text) {
+            win.ask(qsTr("替换输入内容？"), qsTr("当前未发送的内容将被替换。"), qsTr("替换"), () => prompt.text = text)
+        } else {
+            prompt.text = text
+            prompt.cursorPosition = text.length
+            prompt.forceActiveFocus()
+        }
+    }
+    Component.onCompleted: resetView()
+    Timer { id: renderTimer; interval: 90; onTriggered: chat.refresh() }
     property url attachment: ""
     property url preview: ""
-    spacing: win.gap
+    spacing: 10
     function removeImage() {
         inference.discardPaste()
         attachment = ""
@@ -28,12 +60,21 @@ ColumnLayout {
             chat.attachment = url
             chat.preview = thumbnail
         }
-        function onResetComposer() { chat.removeImage() }
+        function onResetComposer() { chat.removeImage(); chat.resetView() }
+        function onResponseChanged() {
+            if (chat.inference.generating) {
+                if (!renderTimer.running) renderTimer.start()
+            } else {
+                renderTimer.stop()
+                chat.refresh()
+            }
+        }
     }
     Component.onDestruction: if (inference) inference.discardPaste()
 
     function submit() {
         if (inference.send(prompt.text, attachment)) {
+            refreshTurn();
             prompt.clear();
             removeImage();
         }
@@ -49,107 +90,205 @@ ColumnLayout {
             chat.preview = selectedFile
         }
     }
-    Hint {
+    Rule {}
+    RowLayout {
         Layout.fillWidth: true
-        text: win.ui(inference.detail) + "\n" + win.ui(inference.capability) + (studio.services.selection ? "" : " · " + win.ui(studio.visionStatus))
+        spacing: 10
+        ChoiceBox {
+            id: modelChoice
+            objectName: "chatModelPicker"
+            Layout.preferredWidth: Math.min(300, Math.max(200,modelLabel.implicitWidth + 67))
+            Layout.preferredHeight: 36
+            popup.width: Math.max(width,340)
+            readonly property var entries: chat.running.concat(library.models.filter(m =>
+                !chat.running.some(row => row.modelId === m.id)))
+            model: entries.map(m => m.generation ? chat.nameFor(m) + " · " + m.engine + " · :" + m.port :
+                                [m.family,m.quant].filter(Boolean).join(" · "))
+            currentIndex: entries.findIndex(m => m.generation ? m.generation === studio.services.selection :
+                                            !chat.selected && m.id === studio.current.id)
+            enabled: !studio.chat.generating && !studio.services.generating && !studio.documents.busy
+            contentItem: RowLayout {
+                spacing: 9
+                Rectangle { implicitWidth: 10; implicitHeight: 10; radius: 5; color: chat.inference.ready ? win.colors.positive : win.colors.muted }
+                LabelText {
+                    id: modelLabel
+                    Layout.fillWidth: true
+                    text: chat.modelName
+                    font.weight: Font.DemiBold
+                    font.pixelSize: 15
+                    elide: Text.ElideMiddle
+                }
+            }
+            onActivated: index => {
+                const m = entries[index]
+                if (!m) return
+                if (m.generation) {
+                    if (studio.services.select(m.generation))
+                        win.showServiceChat = m.generation !== win.defaultChat
+                } else {
+                    win.showServiceChat = false
+                    if (m.id !== studio.current.id) win.switchTo(m)
+                    else if (!studio.chat.ready) win.page = 0
+                }
+            }
+        }
+        LabelText {
+            Layout.fillWidth: true
+            font.pixelSize: 13
+            color: win.colors.secondary
+            text: {
+                const ctx = chat.selected?.context
+                const limit = ctx ? (ctx % 1024 ? String(ctx) : ctx / 1024 + "K") : studio.profile.maxContext
+                return [chat.engineName,limit, !chat.inference.ready ? qsTr("未启动") :
+                    chat.inference.images ? qsTr("支持图片") : qsTr("纯文本")].filter(Boolean).join("   ·   ")
+            }
+            ToolTip.visible: hover.hovered
+            ToolTip.text: win.ui(chat.inference.detail) + "\n" + win.ui(chat.inference.capability)
+            HoverHandler { id: hover }
+        }
+        ChoiceBox {
+            id: history
+            objectName: "chatHistory"
+            Layout.preferredHeight: 35
+            Layout.preferredWidth: historyLabel.implicitWidth + 68
+            popup.width: 300
+            popup.x: width - popup.width
+            enabled: count > 0 && !chat.inference.generating
+            model: chat.inference.archives.map(item => item.title)
+            currentIndex: chat.inference.archives.findIndex(item => item.id === chat.inference.activeChat)
+            contentItem: RowLayout {
+                Glyph { glyph: "history"; side: 17 }
+                LabelText { id: historyLabel; text: qsTr("历史会话"); font.pixelSize: 13 }
+            }
+            onActivated: index => chat.inference.openChat(index)
+        }
+        Btn {
+            visible: !!chat.inference.activeChat
+            enabled: !chat.inference.generating
+            objectName: "deleteChat"
+            glyph: "trash"; kind: "icon"; tip: qsTr("删除对话")
+            onClicked: {
+                const id = chat.inference.activeChat
+                win.ask(qsTr("删除当前对话？"), qsTr("这段对话的所有消息都将从本机删除，删除后无法恢复。"), qsTr("删除对话"), function () {
+                    if (id && id === chat.inference.activeChat && !chat.inference.generating)
+                        chat.inference.clear()
+                })
+            }
+        }
+        Btn {
+            text: qsTr("新对话")
+            glyph: "plus"
+            enabled: !chat.inference.generating
+            onClicked: chat.inference.newChat()
+        }
     }
+    Rule {}
 
-    Card {
+    Item {
         Layout.fillWidth: true
         Layout.fillHeight: true
-
         ColumnLayout {
-            anchors.fill: parent
-            anchors.margins: 14
-            spacing: 8
-            RowLayout {
-                LabelText {
-                    Layout.fillWidth: true
-                    text: win.ui(inference.result) || qsTr("完成的问答仅保存在本机")
-                    elide: Text.ElideRight
-                }
-                Btn {
-                    objectName: "toggleMarkdown"
-                    text: chat.markdown ? qsTr("查看原文") : qsTr("渲染 Markdown")
-                    kind: "link"
-                    enabled: !!(inference.answer || inference.transcript)
-                    onClicked: { response.clear(); chat.markdown = !chat.markdown }
-                }
-                ChoiceBox {
-                    objectName: "chatHistory"
-                    Layout.preferredHeight: 34
-                    Layout.preferredWidth: 225
-                    enabled: count > 0 && !inference.generating
-                    model: inference.archives.map(item => item.title)
-                    currentIndex: inference.archives.findIndex(item => item.id === inference.activeChat)
-                    displayText: qsTr("本机对话历史 (") + count + ")"
-                    onActivated: index => inference.openChat(index)
-                }
-                Btn {
-                    text: qsTr("删除")
-                    enabled: !!inference.activeChat && !inference.generating
-                    objectName: "deleteChat"
-                    kind: "danger"
-                    onClicked: {
-                        const id = inference.activeChat;
-                        win.ask(qsTr("删除当前对话？"), qsTr("这段对话的所有消息都将从本机删除，删除后无法恢复。"), qsTr("删除对话"), function () {
-                            if (id && id === inference.activeChat && !inference.generating)
-                                inference.clear();
-                        });
-                    }
-                }
-                Btn {
-                    text: qsTr("新对话")
-                    enabled: !inference.generating
-                    onClicked: inference.newChat()
-                }
-            }
-            ScrollView {
-                id: output
+            z: 1
+            anchors.centerIn: parent
+            width: parent.width * .8
+            visible: !chat.inference.pastTurns.length && !live.visible
+            spacing: 10
+            Glyph { Layout.alignment: Qt.AlignHCenter; glyph: "logo"; side: 44 }
+            PanelTitle { Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; text: chat.modelName }
+            LabelText {
                 Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                contentWidth: availableWidth
-                TextArea {
-                    id: response
-                    objectName: "chatOutput"
-                    Accessible.name: qsTr("模型输出")
-                    readOnly: true
-                    selectByMouse: true
-                    textFormat: chat.markdown ? TextEdit.RichText : TextEdit.PlainText
-                    wrapMode: TextEdit.Wrap
-                    color: win.colors.text
-                    padding: 10
-                    function refresh() {
-                        text = chat.markdown ? inference.renderedChat() : inference.transcript +
-                            (inference.question ? qsTr("你\n") + inference.question + "\n\n" : "") +
-                            (inference.reasoning ? qsTr("推理\n") + inference.reasoning + "\n\n" : "") +
-                            (inference.answer ? qsTr("回答\n") + inference.answer : "")
-                    }
-                    Component.onCompleted: refresh()
-                    onTextFormatChanged: refresh()
-                    Timer {
-                        id: renderTimer
-                        interval: 100
-                        onTriggered: response.refresh()
-                    }
-                    Connections {
-                        target: chat.inference
-                        function onResponseChanged() {
-                            if (inference.generating) {
-                                if (!renderTimer.running) renderTimer.start()
-                            } else {
-                                renderTimer.stop()
-                                response.refresh()
-                            }
-                        }
-                    }
-                    onContentHeightChanged: {
-                        if (inference.generating)
-                            output.contentItem.contentY = Math.max(0, contentHeight + topPadding + bottomPadding - output.availableHeight);
-                    }
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                color: win.colors.muted
+                text: win.ui(chat.snapshot.result) || (chat.inference.ready ? qsTr("发送消息开始对话") : win.ui(chat.inference.detail) || qsTr("请先启动模型服务"))
+            }
+            Btn {
+                Layout.alignment: Qt.AlignHCenter
+                visible: !chat.inference.ready
+                kind: "soft"
+                text: qsTr("运行总览")
+                onClicked: win.page = 0
+            }
+        }
+        Flickable {
+            id: timeline
+            objectName: "chatTimeline"
+            anchors.fill: parent
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            contentWidth: width
+            contentHeight: thread.height + 12
+            flickableDirection: Flickable.VerticalFlick
+            readonly property real maxY: Math.max(0, contentHeight - height)
+            property bool follow: true
+            function latest() {
+                cancelFlick()
+                follow = true
+                contentY = maxY
+            }
+            function syncBottom() {
+                if (follow && !bar.pressed && !moving) contentY = maxY
+            }
+            // Only user navigation pauses following. Layout changes and reaching
+            // the bottom by hand must never override the reader's choice.
+            onMovementStarted: if (maxY > 0) follow = false
+            onMaxYChanged: if (follow) Qt.callLater(syncBottom)
+            ScrollBar.vertical: ScrollBar {
+                id: bar
+                objectName: "chatScrollBar"
+                policy: timeline.maxY > 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                onPressedChanged: if (pressed) timeline.follow = false
+                contentItem: Rectangle {
+                    implicitWidth: 7; radius: 4
+                    color: bar.pressed || bar.hovered ? win.colors.accent : win.colors.strongBorder
                 }
             }
+            Column {
+                id: thread
+                x: 16
+                width: timeline.width - 32
+                spacing: 12
+                Repeater {
+                    model: chat.inference.pastTurns
+                    delegate: ChatTurn {
+                        required property var modelData
+                        width: thread.width
+                        turn: modelData
+                        modelName: chat.modelName
+                        session: chat.inference
+                        onReuse: text => chat.reuse(text)
+                    }
+                }
+                ChatTurn {
+                    id: live
+                    width: thread.width
+                    current: true
+                    turn: chat.snapshot
+                    modelName: chat.modelName
+                    session: chat.inference
+                    generating: chat.inference.generating
+                    onReuse: text => chat.reuse(text)
+                }
+            }
+        }
+        Btn {
+            objectName: "jumpLatest"
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 8
+            visible: !timeline.follow && timeline.maxY > 0 && (chat.inference.generating || timeline.maxY - timeline.contentY > 1)
+            text: qsTr("回到最新消息")
+            glyph: "latest"
+            kind: "soft"
+            ink: win.colors.text
+            padding: 25
+            implicitHeight: 39
+            background: Rectangle {
+                radius: height / 2; color: win.colors.panel
+                border.color: win.colors.accent
+                Rectangle { visible: chat.inference.generating; width: 6; height: 6; radius: 3; color: win.colors.accent; anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter }
+            }
+            onClicked: timeline.latest()
         }
     }
 
@@ -163,11 +302,12 @@ ColumnLayout {
             spacing: 8
             ScrollView {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 74
+                Layout.preferredHeight: 59
                 clip: true
                 TextArea {
                     id: prompt
                     color: win.colors.text
+                    font.pixelSize: 15
                     placeholderTextColor: win.colors.muted
                     objectName: "chatPrompt"
                     Accessible.name: qsTr("消息")
@@ -189,11 +329,17 @@ ColumnLayout {
                 }
             }
             RowLayout {
+                id: composeActions
                 Btn {
                     text: qsTr("添加图片")
-                    glyph: "plus"
+                    glyph: "attach"
                     enabled: inference.images && !inference.generating
                     onClicked: imagePicker.open()
+                }
+                ReasoningPicker {
+                    session: chat.inference
+                    insetAbove: composer.y + composeActions.y + y
+                    onActivated: prompt.forceActiveFocus()
                 }
                 Image {
                     objectName: "chatThumbnail"
@@ -217,18 +363,50 @@ ColumnLayout {
                     visible: chat.attachment.toString() !== ""
                     onClicked: chat.removeImage()
                 }
+                RowLayout {
+                    visible: chat.inference.generating
+                    spacing: 5
+                    Repeater {
+                        model: 3
+                        Rectangle {
+                            required property int index
+                            implicitHeight: 6; implicitWidth: 6; radius: 3; color: win.colors.accent
+                            SequentialAnimation on opacity {
+                                running: chat.visible && chat.inference.generating && win.motion
+                                loops: Animation.Infinite
+                                PauseAnimation { duration: index * 100 }
+                                NumberAnimation { from: .4; to: 1; duration: 300 }
+                                NumberAnimation { to: .4; duration: 300 }
+                                PauseAnimation { duration: (2-index)*100 }
+                            }
+                        }
+                    }
+                    LabelText { Layout.leftMargin: 6; text: qsTr("正在生成"); color: win.colors.secondary; font.pixelSize: 13 }
+                }
+                LabelText {
+                    visible: sendButton.visible && !chat.attachment.toString() && composer.width > 680
+                    text: sendButton.tip
+                    color: win.colors.muted
+                    font.pixelSize: 12
+                }
                 Btn {
-                    text: qsTr("取消生成")
-                    kind: "danger"
-                    visible: inference.generating
-                    onClicked: inference.cancel()
+                    objectName: "stopGeneration"
+                    tip: qsTr("取消生成")
+                    visible: chat.inference.generating
+                    implicitHeight: 37; implicitWidth: 37
+                    background: Rectangle { radius: 19; color: win.colors.primary }
+                    contentItem: Item { Rectangle { anchors.centerIn: parent; width: 13; height: 13; radius: 2; color: "white" } }
+                    onClicked: chat.inference.cancel()
                 }
                 Btn {
                     id: sendButton
-                    text: qsTr("发送")
+                    objectName: "chatSend"
+                    visible: !chat.inference.generating
+                    glyph: "send"
+                    implicitHeight: 37; implicitWidth: 37
                     tip: qsTr("回车发送，Shift + 回车换行")
                     kind: "major"
-                    enabled: inference.ready && !inference.generating &&
+                    enabled: chat.inference.ready && !chat.inference.generating &&
                              (prompt.text.trim().length > 0 || chat.attachment.toString() !== "")
                     onClicked: chat.submit()
                 }

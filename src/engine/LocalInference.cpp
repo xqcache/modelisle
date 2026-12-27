@@ -103,6 +103,7 @@ void LocalInference::status(QString reason, bool available, int context, bool vi
     chatModel = backend().model;
     chatParameters = backend().parameters;
     chatParameters["ocr"] = Data::isXiaomiOcr(backend().entry);
+    syncEffort();
     images = available && vision && backend().vision && !visionRejected;
     detail = std::move(reason);
     const auto &b = backend();

@@ -8,6 +8,7 @@
 #include "engine/DesktopDownloads.h"
 #include "daemon/Start.h"
 #include "engine/Tools.h"
+#include "engine/DraftRuleFeed.h"
 #include <QDir>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -100,6 +101,13 @@ int main(int argc, char** argv)
                 root->setProperty("page", index);
         });
         timer->start(550);
+    }
+    QTimer rules;
+    if (!qEnvironmentVariableIsSet("LLM_STUDIO_SHOTS") && app.platformName()!="offscreen") {
+        auto check=[] { QThreadPool::globalInstance()->start([] { DraftRuleFeed::refresh(); }); };
+        QObject::connect(&rules,&QTimer::timeout,&app,check);
+        rules.start(60*60*1000);
+        QTimer::singleShot(2000,&app,check);
     }
     const int result = app.exec();
     if (studio.cleanEmptyHome) {

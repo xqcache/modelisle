@@ -113,6 +113,12 @@ void DaemonSession::apply(const Map &report) {
         error = message;
         emit servicesChanged();
     }
+    for (const auto &v:next) {
+        const auto row=v.toMap();
+        const auto generation=row.value("generation").toString();
+        if (row.value("state")=="starting" || !starting.remove(generation)) continue;
+        if (row.value("state")=="failed") emit startFailed(row);
+    }
     if (selected.isEmpty()) return;
     bool live = false;
     for (const auto &v : rows) {
@@ -122,6 +128,7 @@ void DaemonSession::apply(const Map &report) {
     if (!live && ready) {
         cancel();
         ready = false;
+        syncEffort();
         images = false;
         selected.clear();
         detail = "后台实例已断开，请重新选择服务";
@@ -149,6 +156,8 @@ void DaemonSession::issue(Map request) {
             emit memoryWarning(LaunchMemory::describe(reply,true)+"。"+LaunchMemory::risk(true),
                                reply.value("memoryConfirmation").toString());
         } else if (reply.contains("error")) emit notice(LaunchMemory::describe(reply,true));
+        else if (request.value("op")=="start" && reply.value("state")=="starting")
+            starting.insert(reply.value("generation").toString());
         emit servicesChanged();
         refresh();
     });
@@ -186,6 +195,7 @@ bool DaemonSession::select(QString generation) {
     if (generation.isEmpty()) {
         selected.clear();
         ready = false;
+        syncEffort();
         emit changed();
         emit servicesChanged();
         return true;
@@ -210,6 +220,7 @@ bool DaemonSession::select(QString generation) {
                           {"replyLimit",qMin(m.value("replyLimit",4096).toInt(),m["context"].toInt())}};
         images = m.value("vision").toBool() && !visionRejected;
         ready = true;
+        syncEffort(generation);
         detail = "后台实例 · "+chatModel;
         capability = QString("端口 %1 · 上下文 %2 · %3").arg(endpoint).arg(m["context"].toInt()).arg(images?"支持图片":"文本对话");
         emit changed();
@@ -233,6 +244,7 @@ void DaemonSession::postChat(QNetworkRequest request, QByteArray body) {
         auto send = std::exchange(queuedChat,{});
         if (selection()!=gen || watch->result().contains("error")) {
             ready = false;
+            syncEffort();
             result = detail = "后台实例已变化，消息未发送";
             emit changed();
             emit responseChanged();

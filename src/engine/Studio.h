@@ -20,6 +20,7 @@ class Studio : public QObject {
     Q_PROPERTY(QString state MEMBER state NOTIFY stateChanged)
     Q_PROPERTY(QString detail MEMBER detail NOTIFY stateChanged)
     Q_PROPERTY(QString uptime MEMBER uptime NOTIFY stateChanged)
+    Q_PROPERTY(QString logFile READ logFile NOTIFY logChanged)
     Q_PROPERTY(QString log MEMBER log NOTIFY logChanged)
     Q_PROPERTY(QVariantMap cacheFiles MEMBER cacheFiles NOTIFY cacheChanged)
     Q_PROPERTY(QVariantMap resources MEMBER resources NOTIFY resourcesChanged)
@@ -64,6 +65,7 @@ class Studio : public QObject {
     QString chip() const;
     QString memory() const;
     QObject *chat();
+    QString logFile() const { return QFileInfo(lastLogPath).fileName(); }
     Q_INVOKABLE void focusLog(QString generation);
     QObject *services() { return &background; }
     Q_PROPERTY(QObject *documents READ documents CONSTANT)
@@ -124,6 +126,7 @@ class Studio : public QObject {
     void refresh();
     void poll();
     QString logGeneration, lastLogPath;
+    QDateTime lastLogTime;
     void readLog();
     void cacheCommand(QString token);
     QVariantMap cacheFiles;

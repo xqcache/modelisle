@@ -22,19 +22,11 @@ Popup {
     readonly property var profile: image && target.model && !target.kind ? win.pictures.automaticProfile(target.model) : target
     readonly property var tool: image ? win.pictures.engines.find(e => e.id === profile.engine) : null
     readonly property var kind: tool?.kinds.find(k => k.id === profile.kind) || ({})
-    readonly property var weights: (target.files || []).filter(f => f.role === "weight")
-    readonly property var vision: (target.files || []).find(f => f.role === "vision")
-    property bool checked: false
-    onSelectionChanged: checked = false
-    Connections {
-        target: library
-        function onModelChecked(id) { if (panel.target.id === id) panel.checked = true }
-    }
-    readonly property var update: image ? null : library.updates[target.id]
     readonly property bool available: win.canModify && !library.busy && !transfer.tasks.length
-    function show(key) {
+    property string initialEngine: ""
+    function show(key, toolId) {
+        initialEngine = toolId || win.engineId
         selection = key || ""
-        checked = false
         fixedModel = !image && win.page === 3 && !!key
         if (image) win.pictures.scan()
         open()
@@ -42,7 +34,7 @@ Popup {
     contentItem: ColumnLayout {
         spacing: panel.image ? 14 : 10
         RowLayout {
-            PanelTitle { text: qsTr("更新与组件"); Layout.fillWidth: true }
+            PanelTitle { text: panel.image ? qsTr("更新与组件") : qsTr("搜索草稿模型"); Layout.fillWidth: true }
             Btn { kind: "icon"; glyph: "close"; onClicked: panel.close() }
         }
         ChoiceBox {
@@ -100,63 +92,9 @@ Popup {
             text: panel.kind.components ? qsTr("优先复用已匹配的本地组件，确认后再下载缺少的文件。") :
                 panel.kind.id ? qsTr("此模型无需单独匹配组件。") : qsTr("未识别架构，请先在本地模型中确认配置。")
         }
-        RowLayout {
-            visible: !panel.image && !!panel.target.id
-            ColumnLayout {
-                Layout.fillWidth: true
-                RowLayout {
-                    PanelTitle { text: panel.target.family || panel.target.repo || ""; Layout.fillWidth: true }
-                    Pill { text: panel.target.quant || "" }
-                }
-                LabelText { Layout.fillWidth: true; text: panel.target.repo || ""; color: win.colors.muted }
-            }
-            Btn {
-                kind: "soft"
-                text: qsTr("检查更新")
-                enabled: panel.available
-                onClicked: { panel.checked = false; library.check(panel.target.id) }
-            }
-            LabelText {
-                Layout.fillWidth: true
-                visible: !!panel.update
-                text: panel.update ? panel.update.names.length + qsTr(" 个文件有变化 · ") + win.pretty(panel.update.size) : win.ui(library.notice)
-                elide: Text.ElideRight
-            }
-            Btn {
-                text: qsTr("更新分片")
-                visible: !!panel.update
-                enabled: panel.available && (win.off || panel.target.id !== studio.current.id)
-                onClicked: {
-                    const id = panel.target.id
-                    win.askDownload(qsTr("下载变化的分片"), panel.update.names.join("\n") + "\n" + win.pretty(panel.update.size), route => library.update(id,route))
-                }
-            }
-        }
-        Repeater {
-            model: panel.image || !panel.target.id ? [] : [
-                { title: qsTr("模型权重"), files: panel.weights },
-                { title: qsTr("视觉投影"), files: panel.vision ? [panel.vision] : [] }
-            ]
-            delegate: RowLayout {
-                required property var modelData
-                visible: modelData.files.length > 0
-                Layout.fillWidth: true
-                LabelText { text: modelData.title }
-                LabelText {
-                    Layout.fillWidth: true
-                    color: win.colors.muted
-                    text: (modelData.files === panel.weights ? modelData.files.length + qsTr(" 个分片") :
-                          (modelData.files[0]?.path || "").split("/").pop()) + " · " +
-                          win.pretty(modelData.files.reduce((n,f) => n + Number(f.size || 0), 0))
-                }
-                LabelText {
-                    color: win.colors.accent
-                    text: panel.update && modelData.files.some(f => panel.update.names.includes(f.path.split("/").slice(2).join("/"))) ?
-                          qsTr("可更新") : panel.checked ? qsTr("已是最新") : qsTr("未检查")
-                }
-            }
-        }
+        LabelText { visible: panel.fixedModel; Layout.fillWidth: true; text: (panel.target.repo || "") + " · " + (panel.target.quant || ""); color: win.colors.muted }
         DraftAction {
+            preferredEngine: panel.initialEngine
             target: panel.image ? ({}) : panel.target
             available: panel.available
             opened: panel.visible && !panel.image

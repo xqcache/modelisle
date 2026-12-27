@@ -1,6 +1,9 @@
 #include "DraftSources.h"
+#include "engine/DraftRuleFeed.h"
+#include "ModelHealth.h"
 #include "network/DownloadRoute.h"
 #include <QtNetwork>
+#include <algorithm>
 
 namespace DraftSources {
 using namespace DraftFiles;
@@ -93,6 +96,45 @@ struct Reader {
 };
 }
 
+QString evidenceKey(const Map &model,const QString &engine) {
+    const auto folder=binding(model,engine);
+    const auto pkg=manifest(folder);
+    const auto *tool=Registry::find(engine);
+    if (!tool || pkg.isEmpty() || pkg.value("engine","splash")!=engine) return {};
+    QStringList identity{idOf(model),engine,DraftCompatibility::installed(engine).version,pkg.value("repo").toString(),pkg.value("revision").toString()};
+    auto add=[&](const QString &name) {
+        const QFileInfo info(name);
+        if (!info.isFile()) return false;
+        identity<<info.absoluteFilePath()<<ModelHealth::stamp(info);
+        return true;
+    };
+    const auto binary=engine=="llama" ? LaunchProfile::llamaServerPath() : path(tool->directory()+"/install/launcher.py");
+    if (!add(binary)) return {};
+    int weights=0;
+    for (const auto &v:model.value("files").toList()) {
+        const auto f=v.toMap();
+        if (f.value("role")!="weight") continue;
+        const auto rel=f.value("path").toString();
+        if (!under(modelsRoot(),rel) || !add(modelsRoot()+"/"+rel)) return {};
+        ++weights;
+    }
+    if (!weights || !add(modelsRoot()+"/"+folder+"/studio-draft.json")) return {};
+    for (const auto &file:payload(pkg))
+        if (!add(modelsRoot()+"/"+folder+"/"+file)) return {};
+    return "cache/metadata/draft-used-"+digest(identity.join("\n"))+".json";
+}
+bool accepted(const Map &model,const QString &engine) {
+    const auto key=evidenceKey(model,engine);
+    return !key.isEmpty() && under(home(),key) && read(key).value("accepted").toBool();
+}
+void recordAcceptance(QString &key,const Map &counters) {
+    if (key.isEmpty() || (counters.value("draft_acceptance_rate").toDouble()<=0 &&
+                          counters.value("draft_accepted").toDouble()<=0)) return;
+    if (under(home(),key) && QDir().mkpath(path("cache/metadata")))
+        write(key,{{"accepted",true}});
+    key.clear();
+}
+
 Map search(const Map &model,const QString &engine,QString query,const QString &route,bool offline) {
     if (!Registry::find(engine) || format(engine).isEmpty() || idOf(model).isEmpty() ||
         model.value("managedExternally").toBool()) return {{"error","Unsupported draft target"}};
@@ -106,21 +148,24 @@ Map search(const Map &model,const QString &engine,QString query,const QString &r
     }
     const bool direct=query.contains('/');
     if ((direct && !safeRepo(query)) || query.size()>256) return {{"error","Invalid repository"}};
+    if (!offline) DraftRuleFeed::refresh(route);
     const auto name=targetName(model);
     const auto folder=binding(model,engine);
     const auto linked=manifest(folder);
+    const auto tool=DraftCompatibility::installed(engine);
+    const bool verified=!linked.isEmpty() && accepted(model,engine);
     const auto api=Registry::modelEndpoint+"api/models";
     Reader reader;
     reader.offline=offline || qEnvironmentVariableIntValue("HF_HUB_OFFLINE")==1;
     if (!DownloadRoute::apply(reader.net,route)) return {{"error","Invalid proxy"}};
-    QStringList repos;
+    QStringList repos, otherFormats;
     auto add=[&](QString repo) {
         if (safeRepo(repo) && !repos.contains(repo,Qt::CaseInsensitive)) repos<<repo;
     };
     if (direct) add(query);
     else {
-        add(linked.value("repo").toString());
         if (engine=="llama") add(model.value("repo").toString());
+        add(linked.value("repo").toString());
         if (!name.isEmpty()) {
             QStringList urls;
             auto byName=api+"?search="+QString::fromLatin1(QUrl::toPercentEncoding(name))+"&full=true&cardData=true&limit=100";
@@ -130,24 +175,38 @@ Map search(const Map &model,const QString &engine,QString query,const QString &r
                 urls<<api+"?search="+term+"&full=true&cardData=true&limit=100";
                 if (safe(query) && !query.contains(' ')) urls<<byName+"&author="+term;
             }
+            // A full search card already lists the file formats. Reserve detail
+            // requests for potential matches and cards with missing file lists.
+            QStringList fallback;
             for (const auto &page:reader.readBatch(urls)) {
                 for (const auto &v:page.array()) {
                     const auto card=v.toObject();
                     const auto repo=card.value("id").toString();
-                    bool marked=draftName(repo.section('/',-1)) || card["tags"].toVariant().toStringList().contains("dflash2") ||
+                    const bool marked=draftName(repo.section('/',-1)) || card["tags"].toVariant().toStringList().contains("dflash2") ||
                         card["config"].toObject()["architectures"].toVariant().toStringList().contains("DFlash2DraftModel");
-                    for (const auto &s:card["siblings"].toArray())
-                        if (ggufName(repo,s.toObject()["rfilename"].toString())) { marked=true; break; }
-                    if (marked && (query.isEmpty() || repo.contains(query,Qt::CaseInsensitive) ||
-                                   matches(name,repo) || matches(name,card["cardData"].toObject()["base_model"].toString())))
-                        add(repo);
+                    bool gguf=false, tensors=false;
+                    for (const auto &s:card["siblings"].toArray()) {
+                        const auto file=s.toObject()["rfilename"].toString();
+                        gguf |= ggufName(repo,file);
+                        tensors |= file=="model.safetensors";
+                    }
+                    if ((marked || gguf) && (query.isEmpty() || repo.contains(query,Qt::CaseInsensitive) ||
+                                   matches(name,repo) || matches(name,card["cardData"].toObject()["base_model"].toString()))) {
+                        if ((engine=="llama" && gguf) || (engine=="splash" && tensors && marked)) add(repo);
+                        else if (card["siblings"].toArray().isEmpty()) fallback<<repo;
+                        else if (matches(name,repo) && !conflicts(name,repo.section('/',-1))) {
+                            if (engine=="llama" && tensors && marked) otherFormats<<"Safetensors";
+                            if (engine=="splash" && gguf) otherFormats<<"GGUF";
+                        }
+                    }
                 }
             }
+            for (const auto &repo:fallback) add(repo);
         }
     }
     List rows;
-    QStringList otherFormats;
-    QSet<QString> seen;
+    QSet<QString> seen, sources;
+    const auto primary=model.value("repo").toString();
     QList<Map> installed;
     const QDir dir(modelsRoot()+"/"+prefix);
     if (under(modelsRoot(),prefix.chopped(1))) {
@@ -168,7 +227,8 @@ Map search(const Map &model,const QString &engine,QString query,const QString &r
         const bool packed=config.value("quantization_config").toMap().value("format")=="packed";
         for (const auto &v:meta.value("siblings").toList()) {
             const auto file=v.toMap().value("rfilename").toString();
-            const bool related=matches(name,repo.section('/',-1)) || matches(name,file) ||
+            const bool sameRepo=repo.compare(primary,Qt::CaseInsensitive)==0;
+            const bool related=sameRepo || matches(name,repo.section('/',-1)) || matches(name,file) ||
                                matches(name,bases.join(" ")) || repo==linked.value("repo");
             if ((!related && !direct) || conflicts(name,repo.section('/',-1)) || conflicts(name,file)) continue;
             if (!direct && !query.isEmpty() && !QString(repo+" "+file+" DFlash2").contains(query,Qt::CaseInsensitive)) continue;
@@ -199,19 +259,33 @@ Map search(const Map &model,const QString &engine,QString query,const QString &r
             const auto plan=updatePlan(model,compact,choice);
             if (plan.isEmpty()) continue;
             seen.insert(identity);
+            sources.insert(repo.toCaseFolded());
             const bool bound=linked.value("repo")==repo &&
                 linked.value("sourceFile","model.safetensors")==file;
-            const auto state=bound ? (plan.value("available").toBool()?"update":"linked") :
+            const QString state=bound ? (plan.value("available").toBool()?"update":"linked") :
                 plan.value("reuse").toBool()?"installed":"new";
-            rows<<Map{{"repo",repo},{"engine",engine},{"format",format(engine)},{"file",file},
-                      {"quant",quant(file)},{"bytes",target.value("bytes")},{"revision",target.value("revision")},
-                      {"status",state},{"compatibility",related && !packed && (dflash2 || (repo+" "+file).contains("dflash2",Qt::CaseInsensitive))?"candidate":"unknown"},
+            const bool tested=verified && bound && state=="linked" &&
+                linked.value("revision")==target.value("revision");
+            const bool candidate=related && !packed && (dflash2 || (repo+" "+file).contains("dflash2",Qt::CaseInsensitive));
+            auto assessment=tool.assess(plan.value("target").toMap(),plan.value("reuse").toBool());
+            if (tested && assessment.value("compatibility")!="incompatible") {
+                assessment["compatibility"]="verified";
+                assessment["compatibilityReason"]="runtime";
+            } else if (candidate && assessment.value("compatibility")=="unknown") {
+                assessment["compatibility"]="candidate";
+            }
+            Map row{{"repo",repo},{"sameRepo",sameRepo},{"engine",engine},{"format",format(engine)},{"file",file},
+                      {"quant",assessment.value("draftQuant",quant(file))},{"bytes",target.value("bytes")},{"revision",target.value("revision")},
+                      {"status",state},
                       {"metadata",compact},{"choice",choice},{"base",plan.value("base")},
                       {"downloadBytes",plan.value("bytes")},{"previous",linked.value("repo")}};
+            row.insert(assessment);
+            rows<<row;
         }
     };
-    for (int i=0;i<repos.size() && i<32;i+=4) {
-        const auto batch=repos.mid(i,4);
+    constexpr int limit=100, concurrency=6;
+    for (int i=0;i<repos.size() && i<limit;i+=concurrency) {
+        const auto batch=repos.mid(i,qMin(concurrency,limit-i));
         QStringList urls;
         for (const auto &r:batch) urls<<api+"/"+r+"?blobs=true";
         const auto docs=reader.readBatch(urls);
@@ -221,15 +295,19 @@ Map search(const Map &model,const QString &engine,QString query,const QString &r
         }
     }
     for (const auto &pkg:installed) append(metadata(pkg),true,pkg.value("folder").toString());
+    // Offline manifests can be appended after remote hits.
+    std::stable_partition(rows.begin(),rows.end(),[](const QVariant &v){return v.toMap().value("sameRepo").toBool();});
     otherFormats.removeDuplicates();
-    return {{"items",rows},{"partial",reader.errors>0 || repos.size()>32},{"engine",engine},
-            {"otherFormats",otherFormats},{"requiredFormat",format(engine)}};
+    return {{"items",rows},{"sourceCount",int(sources.size())},{"versionCount",int(rows.size())},
+            {"partial",reader.errors>0 || repos.size()>limit},{"engine",engine},
+            {"otherFormats",otherFormats},{"requiredFormat",format(engine)},{"engineVersion",tool.version},{"ruleSource",tool.source}};
 
 }
 
 Map review(const Map &model,const Map &row) {
     const auto remote=row.value("metadata").toMap(), choice=row.value("choice").toMap();
     const auto plan=updatePlan(model,remote,choice);
+    if (incompatible(plan.value("target").toMap(),plan.value("reuse").toBool())) return {};
     if (choice.isEmpty() || plan.isEmpty() || plan.value("base")!=row.value("base")) return {};
     return plan;
 }

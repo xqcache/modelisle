@@ -13,6 +13,8 @@ struct Entry {
 // One entry supplies both the command index and the first line of its manual.
 const Entry commands[] = {
     {"", "", "Models", "模型管理"},
+    {"verify", "MODEL", "Check startup files and engine", "检查启动文件和推理工具"},
+    {"repair", "MODEL", "Restore missing or damaged files", "修复缺失或异常文件"},
     {"draft", "COMMAND", "Find and link DFlash2 sources", "搜索和关联 DFlash2 来源"},
     {"search", "TEXT", "Search model repositories", "搜索模型仓库"},
     {"versions", "REPO", "List quantizations and edition IDs", "列出量化版本和版本 ID"},
@@ -50,6 +52,9 @@ const Entry commands[] = {
 };
 
 const Entry actions[] = {
+    {"draft bindings","MODEL","List engine bindings","查看推理工具绑定"},
+    {"draft bind","MODEL --engine ID --folder DIR","Bind a local draft","绑定本地草稿模型"},
+    {"draft unlink","MODEL --engine ID","Unlink without removing files","解除绑定并保留文件"},
     {"draft search","MODEL","Find candidate draft files","查找草稿模型来源"},
     {"draft link","MODEL --repo AUTHOR/REPO","Verify and link a draft","校验并关联草稿模型"},
     {"studiofile export", "MODEL DIR", "Write a new offline bundle", "将本地模型导出到新目录"},
@@ -149,6 +154,19 @@ QString render(const QString &topic) {
     const bool versions = topic=="versions" || topic=="match" || pull;
     const bool engine = topic=="engine install" || topic=="engine update";
     const bool update = topic=="update";
+    if (topic=="verify" || topic=="repair") {
+        option("    --engine ID","Engine to check","检查指定工具");
+        option("    --alias NAME","Use a model alias","按别名选择");
+    }
+    if (topic=="verify") option("    --sha256","Verify local hashes","完整校验文件");
+    if (topic=="repair" || update) option("    --file PATH","Only this repository file","仅处理指定仓库文件");
+    if (topic=="repair") {
+        option("    --from PATH","Restore --file from a local copy","从本地文件恢复");
+        option("    --direct | --proxy URL","Set download route","指定下载方式");
+        option("-d","Run in background","后台下载");
+    }
+    if (topic=="repair" || topic=="draft bind" || topic=="draft unlink")
+        option("    --dry-run | --yes","Show plan or confirm","显示方案或确认执行");
     const bool modelVersion = topic=="check" || update;
     const bool draft = topic.startsWith("draft ");
     if (draft || modelVersion) option("    --engine ID","Draft engine (with --draft for check/update)","选择草稿模型推理工具，检查和更新时配合 --draft");

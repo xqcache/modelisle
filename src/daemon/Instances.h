@@ -14,7 +14,7 @@ class Instances : public QObject {
         qint64 bytes = 0;
         bool probing = false;
         QSharedPointer<QLockFile> lease, engineLease;
-        QString leaseKey;
+        QString leaseKey, draftEvidence;
         QSharedPointer<Telemetry> telemetry;
     };
     QMap<QString, Instance> jobs;

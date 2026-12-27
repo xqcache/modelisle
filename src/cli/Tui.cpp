@@ -1,3 +1,4 @@
+#include "models/ModelHealth.h"
 #include "Client.h"
 #include "ModelNames.h"
 #include "models/DraftSources.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 
 namespace Cli {
+Map filePlan(const Map &,const QString &,bool);
 namespace {
 using namespace Tui;
 bool isEnter(int key) { return key=='\r' || key=='\n'; }
@@ -178,6 +180,19 @@ Map act(const Map &request) {
     try {
         auto op=request.value("op").toString();
         auto route=str(request,"proxy");
+        if (op=="files") {
+            const auto m=ModelHealth::modelById(idOf(request));
+            if (m.isEmpty()) return {{"error","Unknown model"}};
+            const bool full=request.value("verify").toBool();
+            Map result{{"checks",ModelHealth::report(m,str(request,"engine"),full)}};
+            if (!full) result["plan"]=filePlan(m,route,false);
+            return result;
+        }
+        if (op=="unlink" || op=="bind") {
+            if (!ModelHealth::setBinding(request.value("model").toMap(),str(request,"engine"),request.value("folder").toString()))
+                return {{"error",tr("Model busy or changed","模型正在使用或已变更")}};
+            return {};
+        }
         if (op=="draftSearch") {
             for (const auto &entry:models()) {
                 const auto m=entry.toMap();
@@ -311,7 +326,7 @@ struct Dashboard {
         add("language",tr("Language","界面语言"),
             language=="auto"?tr("System (auto)","跟随系统 (auto)"):language=="zh-CN"?QString("简体中文"):QString("English"),
             tr("Enter cycles through System, Chinese and English. Shared with desktop and CLI.",
-               "按 Enter 切换跟随系统、简体中文和英文。与桌面端和命令行共用。"));
+               "按 Enter 切换系统语言、中文和英文。与桌面端和命令行共用。"));
         data.rows[Settings]=rows;
     }
     void saveSetting(const QString &key) {
@@ -395,7 +410,7 @@ struct Dashboard {
         case Models:
             if (!selected().isEmpty() && !activeJobs(idOf(selected())).isEmpty())
                 return tr("X Stop   Enter View instance   D DFlash2","X 停止   Enter 查看实例   D DFlash2");
-            return tr("S Start   D DFlash2   E Engine","S 启动   D DFlash2   E 切换引擎")+"  "+(engine.isEmpty()?tr("No engine","未安装"):engine);
+            return tr("S Start   F Files   D DFlash2   E Engine","S 启动   F 文件   D DFlash2   E 切换引擎")+"  "+(engine.isEmpty()?tr("No engine","未安装"):engine);
         case Instances: return tr("C Chat   L Logs   X Stop   T Range","C 对话   L 日志   X 停止   T 时间范围");
         case Downloads: return tr("P Pause / resume   X Cancel","P 暂停或继续   X 取消下载");
         case Images: return tr("P Move up next   X Cancel","P 提至下一张   X 取消生成");
@@ -711,6 +726,11 @@ struct Dashboard {
             line(str(m,"model"),Mint);
             line("127.0.0.1:"+str(m,"port")+"/v1",Blue);
             pair("PID",str(m,"pid")); pair(tr("Engine","推理引擎"),str(m,"engine"),Purple);
+            if (m.contains("projectorType")) {
+                paragraph(tr("Unsupported projector","投影不兼容")+" · "+str(m,"projectorType"),Red);
+                paragraph(str(m,"projectorFile"),Amber);
+                line("modelisle logs "+idOf(m),Blue);
+            }
             pair(tr("Context","上下文"),str(m,"context"));
             pair(tr("Resident","常驻内存"),bytes(m,"residentBytes"),Blue);
             pair(tr("Weights","权重"),bytes(m,"weightBytes"));
@@ -886,18 +906,85 @@ struct Dashboard {
         }
         return value.mid(end);
     }
-    QString draftModel, draftEngine, draftQuery;
+    QString fileModel, fileEngine;
+    Map checks, plan;
+    int fileIndex=0;
+    void filesView(Canvas &c,int w,int h) const {
+        const auto rows=checks.value("rows").toList();
+        c.box(0,0,w,h-3,fileModel,fileEngine);
+        c.put(2,1,w-4,tr("Files and status","文件与状态")+" · "+tr("Issues ","异常 ")+str(checks,"issues")+
+            "   "+(plan.isEmpty()?tr("Updates not checked","未检查更新"):tr("Updates ","可更新 ")+QString::number(plan.value("names").toStringList().size())),Mint);
+        c.rule(2,2,w-4);
+        int count=(h-7)/2,first=qMax(0,fileIndex-count+1);
+        for(int i=first;i<first+count && i<rows.size();++i) {
+            int y=3+2*(i-first);
+            auto f=rows.at(i).toMap();
+            const auto state=str(f,"state"),rel=str(f,"path");
+            auto status=ModelHealth::label(state,chinese);
+            bool update=plan.value("names").toStringList().contains(rel.section('/',2));
+            if(i==fileIndex) c.fill(1,y,w-2,Tab);
+            c.put(2,y,w-22,(i==fileIndex?"> ":"  ")+str(f,"role")+"   "+bytes(f,"size")+(update?tr("  Update","  可更新"):""),update?Amber:Text);
+            c.right(w-20,y,18,status,ModelHealth::ok(state)?Mint:Amber);
+            c.put(4,y+1,w-6,f.contains("projectorType") ? str(f,"projectorType")+" · "+rel.section('/',-1) : tail(rel,w-7),Dim);
+        }
+        c.put(1,h-3,w-2,busy?tr("Checking…","检查中…"):notice,Amber);
+        c.put(1,h-2,w-2,tr("V SHA-256   R Repair   U Check updates","V 校验   R 修复异常   U 检查更新"),Mint);
+        c.put(1,h-1,w-2,tr("Enter Update file   A Update all   Esc Back","Enter 更新所选   A 全部更新   Esc 返回"),Blue);
+    }
+    void filesKey(int key) {
+        if(key==27){fileModel.clear();notice.clear();return;}
+        auto rows=checks.value("rows").toList();
+        if(key==Terminal::Up || key=='k') fileIndex=qMax(0,fileIndex-1);
+        if(key==Terminal::Down || key=='j') fileIndex=qMin(qMax(0,int(rows.size())-1),fileIndex+1);
+        if(key=='v' || key=='u') {
+            submit({{"op","files"},{"id",fileModel},{"engine",fileEngine},{"verify",key=='v'},{"proxy",route()}});
+        } else if(key=='r') {
+            if(checks.value("repair").toStringList().isEmpty()) {notice=tr("No automatic repairs","没有可自动修复的文件");return;}
+            pending={{"op","download"},{"action","repair"},{"model",Map{{"id",fileModel}}},
+                     {"paths",checks.value("repair")},{"proxy",route()}};
+            question=tr("Repair ","修复 ")+bytes(checks,"bytes")+" · "+route()+"\n"+checks.value("repair").toStringList().join("\n");
+        } else if(key=='a' || isEnter(key)) {
+            const auto selected=isEnter(key)?QStringList{rows.value(fileIndex).toMap().value("path").toString().section('/',2)}:plan.value("names").toStringList();
+            const auto local=ModelHealth::modelById(fileModel);
+            auto part=ModelHealth::selectFiles(local,plan,selected);
+            if(part.isEmpty() || selected.isEmpty()) {notice=tr("Check for changes first","请先检查可更新的文件");return;}
+            auto updated=plan.value("model").toMap();
+            updated["selectedUpdates"]=selected;
+            pending={{"op","download"},{"action","update"},{"model",updated},{"id",fileModel},{"base",plan.value("base")},{"proxy",route()}};
+            question=tr("Update ","更新 ")+bytes(part,"size")+" · "+route()+"\n"+selected.join("\n");
+        }
+    }
+    QString draftModel, draftEngine, draftVersion, draftRule, draftQuery;
     List draftRows;
-    int draftIndex=0;
+    int draftIndex=0, draftSources=0;
+    bool localOnly=false;
+    void localBindings() {
+        localOnly=true;
+        draftIndex=0;
+        const auto model=ModelHealth::modelById(draftModel);
+        const auto current=DraftFiles::binding(model,draftEngine);
+        const auto capability=DraftCompatibility::installed(draftEngine);
+        draftVersion=capability.version;
+        draftRule=capability.source;
+        draftRows=ModelHealth::localDrafts(draftEngine,model);
+        notice=current.isEmpty()?tr("Not linked","未绑定"):tr("Linked · ","已绑定 · ")+current;
+    }
     void loadDrafts() {
+        localOnly=false;
         draftIndex=0;
         draftRows.clear();
+        draftVersion.clear();
+        draftRule.clear();
         notice.clear();
         submit({{"op","draftSearch"},{"id",draftModel},{"engine",draftEngine},{"query",draftQuery},{"proxy",route()}});
     }
     void draftView(Canvas &c,int w,int h) const {
-        c.box(0,0,w,h-3,"DFlash2 · "+draftModel,draftEngine+"   "+DraftFiles::format(draftEngine));
-        c.put(2,1,w-4,"/ "+(searching?tail(input,w-8)+"_":draftQuery.isEmpty()?
+        const auto counts=localOnly || busy ? QString() :
+            tr("Sources %1 · Versions %2","来源 %1 · 版本 %2").arg(draftSources).arg(draftRows.size())+"   ";
+        const QString source=draftRule=="probe"?tr("Probe","本机探测"):draftRule=="manifest"?tr("Manifest","工具声明"):
+            draftRule=="signed"?tr("Signed","签名规则"):draftRule=="builtin"?tr("Built-in","内置规则"):QString();
+        c.box(0,0,w,h-3,"DFlash2 · "+draftModel,counts+draftEngine+" "+draftVersion+" "+DraftFiles::format(draftEngine)+" "+source);
+        c.put(2,1,w-4,localOnly && !searching ? tr("Local bindings","本地绑定") : "/ "+(searching?tail(input,w-8)+"_":draftQuery.isEmpty()?
               tr("Search author, repository or URL","搜索作者、仓库或网址"):draftQuery),searching?Mint:Blue);
         c.rule(2,2,w-4);
         int count=(h-7)/2, first=qMax(0,draftIndex-count+1);
@@ -906,37 +993,62 @@ struct Dashboard {
             const auto r=draftRows.at(j).toMap();
             int y=3+(j-first)*2;
             auto state=str(r,"status");
-            const auto label=state=="linked"?tr("Linked","已关联"):state=="installed"?tr("Local","已下载"):
+            const bool blocked=r.value("compatibility")=="incompatible";
+            const auto label=blocked?tr("Unsupported","不支持"):state=="linked"?tr("Linked","已关联"):state=="installed"?tr("Local","已下载"):
                              state=="update"?tr("Update","可更新"):tr("Download","可下载");
             if (j==draftIndex) c.fill(1,y,w-2,Tab);
             c.put(2,y,w-14,(j==draftIndex?"> ":"  ")+str(r,"repo"),j==draftIndex?Mint:Text);
-            c.right(w-12,y,10,label,state=="linked"?Mint:Blue);
-            const auto warning=r.value("compatibility")=="unknown"?tr("Unverified ","兼容性未知 "):QString();
+            c.right(w-12,y,10,label,blocked?Amber:state=="linked"?Mint:Blue);
+            const auto warning=blocked ? tr("Incompatible ","版本不兼容 ") :
+                r.value("compatibilityReason")=="check-local-group-size" ? tr("Check group size ","待核对分组大小 ") :
+                r.value("compatibility")=="supported" ? tr("Format supported ","格式支持 ") :
+                r.value("compatibility")=="verified" ? tr("Verified ","已验证兼容 ") :
+                r.value("compatibility")=="candidate" ? tr("Candidate ","候选匹配 ") : tr("Unverified ","兼容性未知 ");
             const auto info=warning+str(r,"quant","")+"  "+bytes(r,"bytes")+"  ";
             c.put(4,y+1,w-6,info+tail(str(r,"file"),qMax(5,w-8-width(info))),Dim);
         }
         c.put(1,h-3,w-2,busy?tr("Searching…","正在查询…"):notice,Amber);
-        c.put(1,h-2,w-2,tr("/ Search   E Engine   R Refresh   ↑↓ Choose","/ 搜索   E 切换工具   R 刷新   ↑↓ 选择"),Mint);
+        c.put(1,h-2,w-2,tr("/ Search   L Local   E Engine   R Refresh   ↑↓ Choose","/ 搜索   L 本地   E 切换工具   R 刷新   ↑↓ 选择"),Mint);
         c.put(1,h-1,w-2,searching?tr("Enter Search   Esc Cancel","Enter 搜索   Esc 取消"):
-              tr("Enter Review or check   Esc Back","Enter 核对关联或检查更新   Esc 返回"),Blue);
+              tr("Enter Review   X Unlink   Esc Back","Enter 核对绑定或更新   X 解除绑定   Esc 返回"),Blue);
     }
     void draftKey(int key) {
         const int last=qMax(0,int(draftRows.size())-1);
+        if(key=='x' || key=='X') {
+            auto m=ModelHealth::modelById(draftModel);
+            const auto folder=DraftFiles::binding(m,draftEngine);
+            if(folder.isEmpty()){notice=tr("Not linked","未绑定");return;}
+            pending={{"op","unlink"},{"model",m},{"engine",draftEngine}};
+            question=tr("Unlink and keep files","解除绑定并保留文件")+" · "+draftModel+" · "+draftEngine+"\n"+folder;
+            return;
+        }
         if (key==27) {draftModel.clear();draftRows.clear();notice.clear();}
         else if (key=='/') {searching=true;input=draftQuery;}
         else if (key==Terminal::Up || key=='k') draftIndex=qMax(0,draftIndex-1);
         else if (key==Terminal::Down || key=='j') draftIndex=qMin(last,draftIndex+1);
-        else if (key=='r' || key=='R') loadDrafts();
+        else if (key=='l' || key=='L') localBindings();
+        else if (key=='r' || key=='R') localOnly?localBindings():loadDrafts();
         else if (key=='e' || key=='E') {
             const auto tools=DraftFiles::engines();
             for (int i=0;i<tools.size();++i) if (idOf(tools[i].toMap())==draftEngine) {
                 draftEngine=idOf(tools[(i+1)%tools.size()].toMap());
-                loadDrafts();
+                localOnly?localBindings():loadDrafts();
                 break;
             }
         } else if (isEnter(key) && !draftRows.isEmpty()) {
             const auto row=draftRows.at(draftIndex).toMap();
             if (row.value("status")=="linked") {draftQuery=str(row,"repo");loadDrafts();return;}
+            if (row.value("compatibility")=="incompatible") {
+                notice=draftEngine+" "+draftVersion+tr(" · Unsupported draft: "," · 不支持该草稿模型 · ")+str(row,"compatibilityReason");
+                return;
+            }
+            if (localOnly) {
+                auto m=ModelHealth::modelById(draftModel);
+                question=tr("Link local draft","绑定本地草稿模型")+" · "+draftModel+" · "+draftEngine+"\n"+
+                    str(row,"repo")+" · "+str(row,"file")+"\n"+str(row,"folder")+tr("\nConfirm compatibility. Keep old files.","\n请确认兼容性，原文件会保留。");
+                pending={{"op","bind"},{"model",m},{"engine",draftEngine},{"folder",row.value("folder")}};
+                return;
+            }
             question=draftModel+" · "+draftEngine+" · "+route()+" / "+bytes(row,"downloadBytes")+
                 "   "+str(row,"previous")+" → "+str(row,"repo")+" / "+str(row,"file")+
                 tr("  Confirm compatibility. Keep old files.","  请确认兼容性，原文件会保留。");
@@ -977,6 +1089,11 @@ struct Dashboard {
         int w=qBound(1,size.width()-1,240),h=qBound(1,size.height(),100);
         if (w<47 || h<12) return {tr("Resize to 48x12 · Q quit","请放大到 48×12 · Q 退出").left(w)};
         Canvas c(w,h,simple(),light());
+        if (!fileModel.isEmpty()) {
+            filesView(c,w,h);
+            if(!pending.isEmpty()) dialog(c,w,h);
+            return c.lines();
+        }
         if (!draftModel.isEmpty()) {
             draftView(c,w,h);
             if (!pending.isEmpty()) dialog(c,w,h);
@@ -1284,13 +1401,22 @@ struct Dashboard {
         }
         if (page==Instances && (key=='c' || enter)) {openChat(m);return;}
         if (page==Images && m.value("state")!="queued" && m.value("state")!="running") return;
+        if (page==Models && key=='f' && !id.isEmpty()) {
+            fileModel=id;
+            fileEngine=engine.isEmpty()?settings().value("defaultEngine").toString():engine;
+            checks=ModelHealth::report(ModelHealth::modelById(id),fileEngine);
+            fileIndex=0;
+            plan.clear();
+            notice.clear();
+            return;
+        }
         if (page==Models && key=='d' && !id.isEmpty() && !DraftFiles::engines().isEmpty()) {
             draftModel=id;
             draftEngine=engine.isEmpty()?Data::settings().value("defaultEngine").toString():engine;
             if (!Registry::find(draftEngine) || DraftFiles::format(draftEngine).isEmpty())
                 draftEngine=idOf(DraftFiles::engines().first().toMap());
             draftQuery.clear();
-            loadDrafts();
+            localBindings();
             return;
         }
         if (page==Models && (key=='s' || enter || key=='x' || key=='e')) {
@@ -1346,13 +1472,28 @@ struct Dashboard {
                 question=LaunchMemory::risk(chinese);
                 page=Models;
             } else if (result.contains("code") || !result.value("error").toString().isEmpty()) notice=LaunchMemory::describe(result,chinese);
-            else if (submitted.value("op")=="draftSearch") {
+            else if (submitted.value("op")=="files") {
+                checks=result.value("checks").toMap();
+                plan=result.value("plan").toMap();
+                notice=tr("Check complete","检查完成");
+            } else if (submitted.value("op")=="bind") {
+                localBindings();
+            } else if (submitted.value("op")=="unlink") {
+                localBindings();
+                notice=tr("Unlinked; files retained","已解除绑定，文件已保留");
+            } else if (!fileModel.isEmpty() && submitted.value("op")=="download") {
+                fileModel.clear();page=Downloads;
+                notice=tr("Queued","已加入下载队列");
+            } else if (submitted.value("op")=="draftSearch") {
+                draftVersion=result.value("engineVersion").toString();
+                draftRule=result.value("ruleSource").toString();
                 draftRows=result.value("items").toList();
+                draftSources=result.value("sourceCount").toInt();
                 const auto formats=result.value("otherFormats").toStringList();
                 notice=draftRows.isEmpty() && !formats.isEmpty()?
                        tr("Found ","找到 ")+formats.join(", ")+tr(", need ","，所选工具需要 ")+DraftFiles::format(draftEngine):
                        result.value("partial").toBool()?tr("Partial results","部分来源未能核实"):
-                       tr("Candidates only. Check compatibility.","候选来源，请核对兼容性");
+                       tr("Check compatibility before linking.","关联前请核对兼容性");
             } else if (submitted.value("action")=="updateDraft") {
                 draftModel.clear();
                 page=Downloads;
@@ -1450,6 +1591,7 @@ struct Dashboard {
                 memory.clear();
                 continue;
             }
+            if (!fileModel.isEmpty()) {filesKey(key>='A' && key<='Z'?key+32:key);continue;}
             if (!draftModel.isEmpty()) {draftKey(key);continue;}
             notice.clear();
             if (!logId.isEmpty()) {

@@ -1,6 +1,7 @@
 #pragma once
 #include "core/Data.h"
 #include "engine/Registry.h"
+#include "engine/DraftCompatibility.h"
 
 namespace DraftFiles {
 using namespace Data;
@@ -35,8 +36,11 @@ inline QString format(const QString &engine) {
 inline List engines() {
     List result;
     for (const auto &tool:Registry::tools)
-        if (!format(tool.id).isEmpty())
-            result << Map{{"id",tool.id},{"name",tool.display},{"format",format(tool.id)}};
+        if (!format(tool.id).isEmpty()) {
+            const auto capability=DraftCompatibility::installed(tool.id);
+            result << Map{{"id",tool.id},{"name",tool.display},{"format",format(tool.id)},
+                          {"engineVersion",capability.version},{"ruleSource",capability.source}};
+        }
     return result;
 }
 inline QStringList payload(const Map &pkg) {
@@ -85,17 +89,28 @@ inline Map package(const Map &meta, const QString &repo, QString folder) {
         bytes += size;
     }
     if (!missing.isEmpty()) return {};
-    return {{"folder",folder},{"repo",repo},{"revision",rev},{"bytes",bytes},{"files",files}};
+    Map result{{"folder",folder},{"repo",repo},{"revision",rev},{"bytes",bytes},{"files",files}};
+    const auto config=DraftCompatibility::facts(meta.value("config").toMap(),
+                                                meta.value("library_name").toString(),meta.value("tags").toStringList());
+    if (!config.isEmpty()) result["config"]=config;
+    return result;
 }
 inline bool draftName(const QString &name) {
     static const QRegularExpression rx(R"((^|[-_./ ])(dflash[-_]?2|drafter|draft|assistant)(?=[-_. /]|$))",
                                         QRegularExpression::CaseInsensitiveOption);
     return rx.match(name).hasMatch();
 }
+// A bare DFlash token identifies a sidecar, not every weight in a repository
+// with DFlash in its name. Keep the stricter repository and Splash rules.
+inline bool draftFileName(const QString &file) {
+    static const QRegularExpression sidecar(R"((^|[-_. ])dflash(?=[-_. ]|$))",
+                                             QRegularExpression::CaseInsensitiveOption);
+    return draftName(file) || sidecar.match(file.section('/',-1)).hasMatch();
+}
 inline bool ggufName(const QString &repo,const QString &file) {
     static const QRegularExpression excluded(R"((mmproj|projector|lora|-\d{5}-of-\d{5}))",QRegularExpression::CaseInsensitiveOption);
     return safe(file) && file.endsWith(".gguf",Qt::CaseInsensitive) && !excluded.match(file).hasMatch() &&
-           (draftName(file) || draftName(repo.section('/',-1)));
+           (draftFileName(file) || draftName(repo.section('/',-1)));
 }
 inline Map selectedPackage(const Map &meta,const QString &engine,const QString &file) {
     const auto repo=meta.value("id").toString(), rev=meta.value("sha").toString();
@@ -103,7 +118,7 @@ inline Map selectedPackage(const Map &meta,const QString &engine,const QString &
     if (engine=="splash" && file=="model.safetensors") return package(meta,repo,{});
     if (engine!="llama" || !ggufName(repo,file)) return {};
     // Some repositories contain both the base weights and a named sidecar.
-    if (!draftName(file)) {
+    if (!draftFileName(file)) {
         for (const auto &v:meta.value("siblings").toList()) {
             const auto name=v.toMap().value("rfilename").toString();
             if (ggufName({},name)) return {};
@@ -122,6 +137,8 @@ inline Map selectedPackage(const Map &meta,const QString &engine,const QString &
                  {"url",Registry::modelEndpoint+repo+"/resolve/"+rev+"/"+file}};
         result={{"folder",folder},{"repo",repo},{"revision",rev},{"engine",engine},
                 {"sourceFile",file},{"bytes",n},{"files",List{desc}}};
+        if (meta.value("tags").toStringList().contains("dflash2") ||
+            (repo+" "+file).contains("dflash2",Qt::CaseInsensitive)) result["dflash2"]=true;
     }
     return result;
 }
@@ -179,7 +196,19 @@ inline Map metadata(const Map &target) {
         siblings << Map{{"rfilename",target.value("sourceFile",f.value("path").toString().section('/',-1))},{"size",f.value("size")},
                         {"lfs",Map{{"sha256",f.value("sha256")}}},{"blobId",f.value("gitBlob")}};
     }
-    return {{"id",target.value("repo")},{"sha",target.value("revision")},{"siblings",siblings}};
+    Map meta{{"id",target.value("repo")},{"sha",target.value("revision")},{"siblings",siblings}};
+    if (target.contains("config")) meta["config"]=target.value("config");
+    if (target.value("dflash2").toBool()) meta["tags"]=QStringList{"dflash2"};
+    return meta;
+}
+
+inline Map compatibility(const Map &pkg,bool local=false) {
+    const auto tool=DraftCompatibility::installed(pkg.value("engine","splash").toString());
+    return tool.assess(pkg,local);
+}
+
+inline bool incompatible(const Map &pkg,bool local=false) {
+    return !pkg.isEmpty() && compatibility(pkg,local).value("compatibility")=="incompatible";
 }
 
 inline Map updatePlan(const Map &model, const Map &remote, const Map &choice={}) {

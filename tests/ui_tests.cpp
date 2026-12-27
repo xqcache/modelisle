@@ -7,6 +7,9 @@
 #include "engine/UiLanguage.h"
 #include "engine/Tools.h"
 #include "models/Match.h"
+#include "models/DraftSources.h"
+#include "models/ModelHealth.h"
+#include "monitor/Counters.h"
 #include "images/ImageRelease.h"
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -150,6 +153,76 @@ class StudioUi : public QObject {
     }
 
 #ifdef STUDIO_TEST_WORKER
+    void rejectedVisionLaunch() {
+        const auto original=settings();
+        const auto server=path("engines/llama.cpp/llama-server");
+        const auto profile="config/profiles/llama/projector-test.json";
+        auto restore=qScopeGuard([&] {
+            Ipc::call({{"op","shutdown"}});
+            write("config/settings.json",original);
+            for (const auto &name:QStringList{server,path(profile),path("config/models.json"),
+                    path("run/logs/llama.log"),path("models/main.gguf"),path("models/vision.gguf")})
+                QFile::remove(name);
+        });
+        for (auto dir:{"engines/llama.cpp","run/logs","config/profiles/llama"}) QVERIFY(QDir().mkpath(path(dir)));
+        auto put=[](QString name,QByteArray bytes) {
+            QFile f(name);
+            return f.open(QIODevice::WriteOnly) && f.write(bytes)==bytes.size();
+        };
+        QVERIFY(put(server,R"(#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--mmproj" ]; then
+    echo "E load_hparams: unknown projector type: demo-v2"
+    echo "E failed to load multimodal model, '$2'"
+    exit 1
+  fi
+  shift
+done
+exit 2
+)"));
+        QVERIFY(QFile::setPermissions(server,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        QVERIFY(put(path("run/logs/llama.log"),"loaded multimodal model, 'other-model/old.gguf'"));
+        QVERIFY(put(path("models/main.gguf"),"test"));
+        QVERIFY(put(path("models/vision.gguf"),"test"));
+        Map demo=original;
+        demo["defaultEngine"]="llama";
+        demo["active"]="projector-test";
+        QVERIFY(write("config/settings.json",demo));
+        const List files{Map{{"role","weight"},{"path","main.gguf"},{"size",4}},
+                         Map{{"role","vision"},{"path","vision.gguf"},{"size",4}}};
+        const Map model{{"id","projector-test"},{"family","Example"},{"repo","demo/vision"},
+                         {"alias","demo-vision"},{"parts",1},{"files",files}};
+        QVERIFY(write("config/models.json",{{"models",List{model}}}));
+        QVERIFY(write(profile,{{"vision",true},{"maxContext","8K"}}));
+        TestWindow view;
+        auto *w=view.window();
+        QVERIFY(w && QTest::qWaitForWindowExposed(w));
+        view.studio.focusLog({});
+        QVERIFY(view.studio.property("log").toString().isEmpty());
+        auto *service=qobject_cast<DaemonSession *>(view.studio.services());
+        QSignalSpy failed(service,&DaemonSession::startFailed);
+        service->serve("projector-test","llama",8192);
+        QTRY_COMPARE_WITH_TIMEOUT(failed.size(),1,12000);
+        const auto row=failed.first().first().toMap();
+        QCOMPARE(row.value("projectorType").toString(),"demo-v2");
+        QCOMPARE(row.value("projectorFile").toString(),"vision.gguf");
+        view.studio.focusLog({});
+        const auto log=view.studio.property("log").toString();
+        QVERIFY(log.contains("unknown projector type: demo-v2") && log.contains("main.gguf") && !log.contains("other-model"));
+        QCOMPARE(view.studio.logFile(),idOf(row)+".log");
+        QTRY_VERIFY(w->property("blocked").toBool());
+        const auto checks=view.library.health("projector-test","llama");
+        QCOMPARE(checks.value("projectorType").toString(),"demo-v2");
+        QVERIFY(checks.value("repair").toStringList().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(w,"textDraft"));
+        QTRY_VERIFY(!w->property("blocked").toBool());
+        QVERIFY(read(profile).value("vision").toBool());
+        view.studio.focusLog("missing-generation");
+        QVERIFY(view.studio.property("log").toString().isEmpty());
+        QVERIFY(put(path("run/logs/"+idOf(row)+".log"),log.toUtf8().replace("vision.gguf","others.gguf")));
+        QVERIFY(view.library.health("projector-test","llama").value("projectorType").toString().isEmpty());
+    }
+
     void desktopLaunchAndReconnect() {
         const auto original = settings();
         const auto server = path("engines/llama.cpp/llama-server");
@@ -280,6 +353,124 @@ class StudioUi : public QObject {
         QTRY_COMPARE(view.window()->property("downloadCount").toInt(),0);
     }
 
+    void modelFileViews() {
+        const auto original=settings();
+        auto restore=qScopeGuard([&] {
+            write("config/settings.json",original);
+            QFile::remove(path("config/models.json"));
+        });
+        Map prefs=original;
+        prefs["active"]="health-test";
+        prefs["defaultEngine"]="llama";
+        QVERIFY(write("config/settings.json",prefs));
+        QString repo="example/Example-30B-GGUF";
+        List files{Map{{"role","weight"},{"path",repo+"/Example-30B-Q4_K_M.gguf"},{"size",1234},{"sha256",digest("example")}},
+                   Map{{"role","vision"},{"path",repo+"/mmproj-BF16.gguf"},{"size",4},{"sha256",digest("good")}}};
+        Map model{{"id","health-test"},{"family","Example-30B"},{"repo",repo},{"quant","Q4_K_M"},
+                  {"files",files},{"parts",1},{"revision",QString(40,'b')}};
+        const auto folder=QString("_shared/DFlash2/fixture-gguf");
+        QVERIFY(QDir().mkpath(path("models/"+folder)));
+        auto cleanDraft=qScopeGuard([&]{QDir(path("models/"+folder)).removeRecursively();});
+        QFile draft(path("models/"+folder+"/draft.gguf"));
+        QVERIFY(draft.open(QIODevice::WriteOnly));
+        draft.write("test");draft.close();
+        Map pkg{{"folder",folder},{"engine","llama"},{"repo","example/Example-30B-assistant"},
+                {"sourceFile","Example-30B-draft.gguf"},{"revision",QString(40,'a')},{"bytes",4},
+                {"files",List{Map{{"path",folder+"/draft.gguf"},{"size",4},{"sha256",digest("test")}}}}};
+        QVERIFY(write("models/"+folder+"/studio-draft.json",pkg));
+        model["draftBindings"]=Map{{"llama",folder}};
+        QVERIFY(write("config/models.json",{{"models",List{model}}}));
+        QVERIFY(QDir().mkpath(path("models/"+repo)));
+        QVERIFY(QDir().mkpath(path("cache/metadata")));
+        QFile part(path("models/"+repo+"/mmproj-BF16.gguf"));
+        QVERIFY(part.open(QIODevice::WriteOnly));
+        part.write("oops");part.close();
+        TestWindow view;
+        auto *w=view.window();
+        QVERIFY(w && QTest::qWaitForWindowExposed(w));
+        const auto before=view.studio.property("viewSettings").toMap().value("appearance","system").toString();
+        view.studio.setViewOption("appearance","dark");
+        auto reset=qScopeGuard([&]{view.studio.setViewOption("appearance",before);});
+        w->resize(1440,900);
+        view.library.verify("health-test","llama");
+        QTRY_VERIFY(!view.library.waiting);
+        auto rows=view.library.health("health-test","llama").value("rows").toList();
+        QCOMPARE(rows[0].toMap().value("state").toString(),"missing");
+        QCOMPARE(rows[1].toMap().value("state").toString(),"hash");
+        const auto shots=qEnvironmentVariable("LLM_STUDIO_TEST_SHOTS");
+        if (!shots.isEmpty()) {QTest::qWait(240);QVERIFY(w->grabWindow().save(shots+"/overview.png"));}
+        QCOMPARE(rows[2].toMap().value("state").toString(),"verified");
+        QVERIFY(w->property("blocked").toBool());
+        auto *review=findVisual(w->contentItem(),"openFileStatus");
+        QVERIFY(review && review->isVisible());
+        QTest::mouseClick(w,Qt::LeftButton,{},review->mapToScene(review->boundingRect().center()).toPoint());
+        QTRY_COMPARE(w->property("page").toInt(),3);
+        view.library.updates["health-test"]=Map{{"names",QStringList{"Example-30B-Q4_K_M.gguf","mmproj-BF16.gguf"}},
+            {"size",1238},{"model",model}};
+        emit view.library.changed();
+        for (int i=0;i<3;++i) {
+            auto key="fileTab"+QString::number(i);
+            QTRY_VERIFY(findVisual(w->contentItem(),key));
+            auto *tab=findVisual(w->contentItem(),key);
+            QVERIFY(tab->isVisible());
+            QTest::mouseClick(w,Qt::LeftButton,{},tab->mapToScene(tab->boundingRect().center()).toPoint());
+            QTest::qWait(210);
+            if (!shots.isEmpty()) QVERIFY(w->grabWindow().save(shots+"/"+key+".png"));
+        }
+        w->resize(1060,710);
+        QTest::qWait(150);
+        if (!shots.isEmpty()) QVERIFY(w->grabWindow().save(shots+"/compact.png"));
+    }
+    void draftCompatibilityEvidence() {
+        const auto folder=QString("_shared/DFlash2/test-proof");
+        const auto repo=QString("org/Example-8B-GGUF");
+        const auto server=path("engines/llama.cpp/llama-server");
+        const auto weight=path("models/example-8b.gguf");
+        const auto draft=path("models/"+folder+"/draft.gguf");
+        auto cleanup=qScopeGuard([&] {
+            for (const auto &f:{server,weight,draft,path("models/"+folder+"/studio-draft.json")}) QFile::remove(f);
+            QDir().rmdir(path("models/"+folder));
+        });
+        for (const auto &file:{server,weight,draft}) {
+            QVERIFY(QDir().mkpath(QFileInfo(file).absolutePath()));
+            QFile f(file);
+            QVERIFY(f.open(QIODevice::WriteOnly|QIODevice::NewOnly));
+            QCOMPARE(f.write("test"),4);
+        }
+        QVERIFY(QFile::setPermissions(server,QFileDevice::ReadOwner|QFileDevice::ExeOwner));
+        Map file{{"path",folder+"/draft.gguf"},{"size",4},{"sha256",QString(64,'e')}};
+        Map pkg{{"repo",repo},{"folder",folder},{"engine","llama"},{"revision",QString(40,'a')},
+                {"sourceFile","dflash-Example-8B-Q8_0.gguf"},{"files",List{file}}};
+        QVERIFY(write("models/"+folder+"/studio-draft.json",pkg));
+        Map model{{"id","proof"},{"repo",repo},{"draftBindings",Map{{"llama",folder}}},
+                  {"files",List{Map{{"role","weight"},{"path","example-8b.gguf"}}}}};
+        auto status=[&] {
+            auto data=DraftSources::search(model,"llama",repo,"direct",true);
+            return data.value("items").toList().value(0).toMap().value("compatibility").toString();
+        };
+        QCOMPARE(status(),"unknown");
+        auto key=DraftSources::evidenceKey(model,"llama");
+        QVERIFY(!key.isEmpty());
+        DraftSources::recordAcceptance(key,{{"draft_acceptance_rate",0.0}});
+        QCOMPARE(status(),"unknown");
+        DraftSources::recordAcceptance(key,Counters::llama("llamacpp:prompt_tokens_total 4\nllamacpp:tokens_predicted_total 7\nllamacpp:draft_tokens_accepted_total 2\n"));
+        QVERIFY(key.isEmpty());
+        QCOMPARE(status(),"verified");
+        QCOMPARE(ModelHealth::localDrafts("llama",model).first().toMap().value("compatibility").toString(),"verified");
+        QCOMPARE(ModelHealth::boundCompatibility(model,"llama",pkg).value("compatibility").toString(),"verified");
+#ifndef Q_OS_WIN
+        const QString release="engines/llama.cpp/release.json";
+        QVERIFY(write(release,{{"version","b13368"}}));
+        QCOMPARE(status(),"unknown");
+        QVERIFY(QFile::remove(path(release)));
+        QCOMPARE(status(),"verified");
+#endif
+        QFile f(weight);
+        QVERIFY(f.open(QIODevice::Append));
+        QCOMPARE(f.write("changed"),7);
+        f.close();
+        QCOMPARE(status(),"unknown");
+    }
     void draftSourceDialog() {
         auto restore=qScopeGuard([] { QFile::remove(path("config/models.json")); });
         Map first{{"id","other"},{"family","Other-3B"},{"repo","org/Other-3B"},{"quant","Q4"},{"files",List{}}};
@@ -300,21 +491,78 @@ class StudioUi : public QObject {
         QVERIFY(findVisual(w->contentItem(),"draftRepo"));
         auto *list=findVisual(w->contentItem(),"draftSources");
         QVERIFY(list);
-        Map row{{"repo","org/Example-DFlash2"},{"file","one.gguf"},{"quant","Q4_0"},
-                {"format","GGUF"},{"revision",QString(40,'a')},{"status","new"},{"bytes",16},{"downloadBytes",16}};
+        Map row{{"repo","org/Example-8B"},{"file","dflash-one.gguf"},{"quant","Q4_0"},
+                {"compatibility","verified"},{"sameRepo",true},{"status","linked"},
+                {"format","GGUF"},{"revision",QString(40,'a')},{"bytes",16},{"downloadBytes",16}};
         List rows{row};
-        row["file"]="two.gguf";
+        row["file"]="dflash-two.gguf";
+        row["compatibility"]="unknown";
+        row["status"]="new";
         row["quant"]="Q8_0";
         rows<<row;
         row["repo"]="other/Example-DFlash2";
+        row["sameRepo"]=false;
+        row["compatibility"]="candidate";
         rows<<row;
         const auto tool=results.last().at(1).toString();
         view.library.sourcesFound("other",tool,{{"items",rows}});
         QCOMPARE(list->property("count").toInt(),0);
         view.library.sourcesFound("sample",tool,{{"items",rows}});
         QTRY_COMPARE(list->property("count").toInt(),2);
+        auto *summary=findVisual(w->contentItem(),"draftSummary");
+        QVERIFY(summary);
+        QTRY_VERIFY(summary->property("text").toString().contains("2 · "));
+        QVERIFY(summary->property("text").toString().endsWith("3"));
+        QTRY_VERIFY(findVisual(list,"draftCompatibility"));
+        QVERIFY(findVisual(list,"draftCompatibility")->property("verified").toBool());
+        QTRY_VERIFY(findVisual(list,"draftVariant"));
+        auto *variant=findVisual(list,"draftVariant");
+        QCOMPARE(variant->property("count").toInt(),2);
+        QVERIFY(QMetaObject::invokeMethod(variant,"activated",Q_ARG(int,1)));
+        QTRY_VERIFY(!findVisual(list,"draftCompatibility")->property("verified").toBool());
+
+        row["compatibility"]="incompatible";
+        row["compatibilityReason"]="quantization";
+        view.library.sourcesFound("sample",tool,{{"items",List{row}}});
+        QTRY_COMPARE(list->property("count").toInt(),1);
+        QTRY_VERIFY(findVisual(list,"draftCompatibility")->property("blocked").toBool());
+        QVERIFY(!findVisual(list,"draftAction")->isEnabled());
+        row["compatibility"]="supported";
+        view.library.sourcesFound("sample",tool,{{"items",List{row}}});
+        QTRY_VERIFY(findVisual(list,"draftCompatibility")->property("supported").toBool());
+        QVERIFY(!findVisual(list,"draftCompatibility")->property("verified").toBool());
+
+        // Exercise the QML search field and the real offline worker, including
+        // the format switch, instead of only injecting presentation data.
+        const auto repo=model["repo"].toString();
+        const auto metaFile="cache/metadata/cli-"+digest(Registry::modelEndpoint+"api/models/"+repo+"?blobs=true")+".json";
+        auto clean=qScopeGuard([&]{QFile::remove(path(metaFile));});
+        QVERIFY(QDir().mkpath(path("cache/metadata")));
+        auto blob=[](QString name) {
+            return Map{{"rfilename",name},{"size",10},{"lfs",Map{{"sha256",QString(64,'b')}}}};
+        };
+        QVERIFY(write(metaFile,{{"id",repo},{"sha",QString(40,'b')},{"siblings",List{
+            blob("main.gguf"),blob("dflash-Example-8B-Q4_0.gguf"),blob("dflash-Example-8B-Q8_0.gguf")}}}));
+        auto *field=findVisual(w->contentItem(),"draftRepo");
+        field->setProperty("text",repo);
+        auto *engine=findVisual(w->contentItem(),"draftEngine");
+        const int index=engine->property("model").toStringList().indexOf("llama.cpp · GGUF");
+        QVERIFY(index>=0);
+        results.clear();
+        QVERIFY(QMetaObject::invokeMethod(engine,"activated",Q_ARG(int,index)));
+        QTRY_VERIFY(!results.isEmpty());
+        QCOMPARE(results.last().at(1).toString(),"llama");
+        QTRY_COMPARE(list->property("count").toInt(),1);
         QTRY_VERIFY(findVisual(list,"draftVariant"));
         QCOMPARE(findVisual(list,"draftVariant")->property("count").toInt(),2);
+        QVERIFY(summary->property("text").toString().endsWith("2"));
+        results.clear();
+        field->setProperty("text","Q8_0");
+        QVERIFY(QMetaObject::invokeMethod(field,"accepted"));
+        QTRY_VERIFY(!results.isEmpty());
+        const auto hits=results.last().at(2).toMap()["items"].toList();
+        QCOMPARE(hits.size(),1);
+        QCOMPARE(hits.first().toMap()["quant"].toString(),"Q8_0");
         QVERIFY(!view.library.transfer.busy());
     }
 
@@ -390,12 +638,13 @@ class StudioUi : public QObject {
         QVERIFY(view.studio.save(w->property("draft").toMap()));
         QVERIFY(!profile(model).value("draftEnabled", true).toBool());
         QVERIFY(QFile::remove(base + "/model.safetensors"));
-        QSignalSpy messages(&view.studio,&Studio::message);
+        QSignalSpy messages(&view.studio,&Studio::launchFailed);
         auto incomplete = profile(model);
         incomplete["draftEnabled"] = true;
         incomplete["engine"] = "splash";
         view.studio.launch(incomplete);
-        QVERIFY(!messages.isEmpty() && messages.last().first().toString().contains("DFlash2"));
+        QCOMPARE(messages.size(),1);
+        QVERIFY(messages.last().first().toString().contains(folder+"/model.safetensors"));
         QVERIFY(!profile(model).value("draftEnabled",true).toBool());
         QVERIFY(QFile::remove(path("config/profiles/sample.json")));
     }
@@ -1800,7 +2049,10 @@ class StudioUi : public QObject {
         auto *quick = output->property("textDocument").value<QQuickTextDocument *>();
         QVERIFY(quick && toggle);
         auto *doc = quick->textDocument();
-        QVERIFY(doc->toPlainText().contains("**literal**"));
+        auto *question=root->findChild<QObject *>("chatQuestion");
+        QVERIFY(question);
+        QCOMPARE(question->property("text").toString(),QString("**literal**"));
+        QVERIFY(!doc->toPlainText().contains("**literal**"));
         QVERIFY(doc->toPlainText().contains("Strong"));
         QVERIFY(!doc->toPlainText().contains("**Strong**"));
         QVERIFY(doc->toPlainText().contains("int x = 1;"));
@@ -1811,14 +2063,185 @@ class StudioUi : public QObject {
         QVERIFY(QMetaObject::invokeMethod(toggle,"clicked"));
         QVERIFY(doc->toHtml().contains("<table"));
     }
+    void chatScroll() {
+        class Stream : public ChatSession {
+        public:
+            void sample() {
+                ready=images=true;
+                effortChoices={"auto","none","low","medium","high"};
+                emit effortChanged();
+                question="拍摄夜景时，怎样让照片更清晰？";
+                reasoning="先区分手持和三脚架两种场景，再给出曝光建议。";
+                answer="## 夜景拍摄的三个要点\n\n1. **稳定机身**　双手握稳手机，或使用三脚架。\n"
+                       "2. **降低感光度**　光线允许时，优先使用低 ISO。\n3. **控制曝光**　对准亮部测光，保留灯光细节。";
+                askedAt=repliedAt="20:16";
+                thoughtMs=3200;
+                outputTokens=128;
+                answerMs=4000;
+                result="生成完成";
+                emit changed();
+                emit responseChanged();
+            }
+            void shorten() {
+                answer="## 手持拍摄的快门设置";
+                emit responseChanged();
+            }
+            void extend(int n) {
+                if (!generating()) {
+                    pastTurns.append(currentTurn());
+                    emit turnsChanged();
+                    resetTiming();
+                    queuedChat=[]{};
+                    askedAt=repliedAt="20:17";
+                    question="手持拍摄时，快门速度怎么选？";
+                    reasoning.clear();
+                    answer="## 手持拍摄的快门设置";
+                    result="正在生成";
+                }
+                for (int i=0;i<n;++i)
+                    answer+="\n\n"+QString::number(i+1)+". **测试快门**　拍摄静止物体时，可以先从 1/60 秒开始，放大照片检查细节。";
+                emit responseChanged();
+            }
+        } stream;
+        TestWindow view;
+        auto *w=view.window();
+        QVERIFY(w && QTest::qWaitForWindowExposed(w));
+        w->resize(1440,900);
+        view.studio.setViewOption("appearance","dark");
+        auto restore=qScopeGuard([&]{view.studio.setViewOption("appearance","system");});
+        w->setProperty("page",9);
+        auto get=[&](QString name){return w->findChild<QQuickItem *>(name);};
+        QTRY_VERIFY(get("localChat"));
+        auto *chat=get("localChat");
+        QVERIFY(chat->setProperty("inference",QVariant::fromValue(static_cast<QObject *>(&stream))));
+        auto *list=get("chatTimeline");
+        auto *jump=get("jumpLatest");
+        auto *bar=get("chatScrollBar");
+        QVERIFY(list && jump && bar);
+        auto pos=[&] {return list->property("contentY").toReal();};
+        auto bottom=[&] {return list->property("maxY").toReal();};
+        auto shot=[&](QString file){
+            const auto dir=qEnvironmentVariable("MODELISLE_CHAT_SHOTS");
+            if (!dir.isEmpty()) QVERIFY(w->grabWindow().save(dir+"/"+file+".png"));
+        };
+        stream.sample();
+        view.studio.setProperty("current",Map{{"family","Example-30B"}});
+        view.studio.setProperty("profile",Map{{"maxContext","128K"}});
+        QTest::qWait(260);
+        shot("expanded");
+        auto *picker=get("chatEffort");
+        QVERIFY(picker && picker->isVisible() && picker->isEnabled());
+        auto press=[&](QQuickItem *item) {
+            QTest::mouseClick(w,Qt::LeftButton,{},item->mapToScene(item->boundingRect().center()).toPoint());
+        };
+        press(picker);
+        auto high=[&]{return findVisual(w->contentItem(),"effort_high");};
+        QTRY_VERIFY(high() && high()->isVisible());
+        QTest::qWait(150);
+        QVERIFY(high()->mapToScene(QPointF(0,high()->height())).y() < get("chatPrompt")->mapToScene(QPointF()).y());
+        shot("effort");
+        press(high());
+        QTRY_COMPARE(stream.effort(),"high");
+        QTRY_VERIFY(get("chatPrompt")->hasActiveFocus());
+        QVERIFY(picker->property("displayText").toString().contains("高"));
+        auto *toggle=get("toggleThought");
+        QVERIFY(toggle && toggle->isVisible());
+        const auto before=list->property("contentHeight").toReal();
+        QVERIFY(QMetaObject::invokeMethod(toggle,"clicked"));
+        QTRY_VERIFY(list->property("contentHeight").toReal()<before);
+        stream.extend(60);
+        QTRY_VERIFY(!picker->isEnabled());
+        QTRY_VERIFY(bottom()>500 && qAbs(pos()-bottom())<1);
+        auto here=list->mapToScene(list->boundingRect().center());
+        QWheelEvent wheel(here,w->mapToGlobal(here.toPoint()),QPoint(0,180),QPoint(0,120),Qt::NoButton,Qt::NoModifier,
+                          Qt::ScrollUpdate,false);
+        QCoreApplication::sendEvent(w,&wheel);
+        QTRY_VERIFY(pos()<bottom()-1);
+        QTest::qWait(300);
+        const auto paused=pos(),end=bottom();
+        stream.extend(20);
+        QTRY_VERIFY(bottom()>end+200);
+        QTest::qWait(200);
+        QCOMPARE(pos(),paused);
+        QVERIFY(jump->isVisible());
+        auto click=[&]{QTest::mouseClick(w,Qt::LeftButton,{},jump->mapToScene(jump->boundingRect().center()).toPoint());};
+        // Reaching the end by hand is not a request to follow future tokens.
+        list->setProperty("contentY",bottom());
+        QCOMPARE(pos(),bottom());
+        const auto manualEnd=pos();
+        stream.extend(8);
+        QTRY_VERIFY(bottom()>manualEnd+100);
+        QTest::qWait(200);
+        QVERIFY(qAbs(pos()-manualEnd)<1);
+        QVERIFY(jump->isVisible());
+        // A temporary reflow below one screen must not restore following.
+        w->resize(1440,1250);
+        stream.shorten();
+        QTRY_VERIFY_WITH_TIMEOUT(bottom()==0,2000);
+        w->resize(1440,900);
+        stream.extend(40);
+        QTRY_VERIFY(bottom()>500);
+        QTest::qWait(150);
+        QCOMPARE(pos(),0.);
+        QVERIFY(jump->isVisible());
+        click();
+        QTRY_VERIFY(qAbs(pos()-bottom())<1 && !jump->isVisible());
+        const auto y=pos();
+        stream.extend(12);
+        QTRY_VERIFY(pos()>y && qAbs(pos()-bottom())<1);
+        const auto thumb=bar->mapToScene(QPointF(bar->width()/2,bar->height()*(1-bar->property("visualSize").toReal()/2))).toPoint();
+        QTest::mousePress(w,Qt::LeftButton,{},thumb);
+        QTest::mouseMove(w,thumb-QPoint(0,45),40);
+        QTest::mouseMove(w,thumb-QPoint(0,180),40);
+        QTest::mouseRelease(w,Qt::LeftButton,{},thumb-QPoint(0,180));
+        QTRY_VERIFY(jump->isVisible());
+        const auto held=pos();
+        stream.extend(12);
+        QTest::qWait(250);
+        QVERIFY(qAbs(pos()-held)<1);
+        list->setProperty("contentY",0);
+        QTest::qWait(150);
+        shot("paused");
+        view.studio.setViewOption("appearance","light");
+        w->resize(1060,710);
+        QTest::qWait(180);
+        shot("compact");
+        QVERIFY(jump->isVisible());
+        stream.cancel();
+        QTest::qWait(140);
+        QCOMPARE(pos(),0.);
+        click();
+        QTRY_VERIFY(qAbs(pos()-bottom())<1);
+        stream.newChat();
+        QTRY_VERIFY(bottom()==0);
+        stream.sample();
+        stream.extend(40);
+        QTRY_VERIFY(bottom()>500 && qAbs(pos()-bottom())<1);
+        w->resize(1440,1250);
+        stream.shorten();
+        QTRY_VERIFY_WITH_TIMEOUT(bottom()==0,2000);
+        w->resize(1440,900);
+        stream.extend(40);
+        QTRY_VERIFY(bottom()>500 && qAbs(pos()-bottom())<1);
+        stream.cancel();
+    }
     void chatEnter() {
+        // Capture Enter synchronously without ever contacting a local inference endpoint.
+        class Input : public ChatSession {
+            void postChat(QNetworkRequest, QByteArray) override {
+                queuedChat=[]{};
+                emit responseChanged();
+            }
+        } input;
         TestWindow view;
         auto *root = view.window();
         QVERIFY(root);
         root->setProperty("page",9);
         QTRY_VERIFY(root->findChild<QQuickItem *>("chatPrompt"));
         auto *prompt = root->findChild<QQuickItem *>("chatPrompt");
-        auto *session = view.studio.chat();
+        auto *session = &input;
+        QVERIFY(root->findChild<QObject *>("localChat")->setProperty("inference",QVariant::fromValue(static_cast<QObject *>(session))));
+        QVERIFY(!root->findChild<QQuickItem *>("chatEffort")->isVisible());
         prompt->forceActiveFocus();
         prompt->setProperty("text","first");
         prompt->setProperty("cursorPosition",5);
@@ -1828,6 +2251,9 @@ class StudioUi : public QObject {
         QTest::keyClick(root,Qt::Key_Return);
         QCOMPARE(prompt->property("text").toString(),QString("first\n"));
         session->setProperty("ready",true);
+        QTest::keyClick(root,Qt::Key_Enter,Qt::ShiftModifier);
+        QCOMPARE(prompt->property("text").toString(),QString("first\n\n"));
+        QVERIFY(!session->generating());
         QInputMethodEvent preedit("ni",{});
         QCoreApplication::sendEvent(prompt,&preedit);
         QVERIFY(prompt->property("inputMethodComposing").toBool());

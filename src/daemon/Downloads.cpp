@@ -66,7 +66,7 @@ Map Downloads::command(const Map &req) {
     }
     const bool draft = action=="updateDraft";
     const bool selection = action=="enqueue";
-    if (action=="pull" || action=="update" || draft || selection) {
+    if (action=="repair" || action=="pull" || action=="update" || draft || selection) {
         if (active() >= 3) return Ipc::error(3,"Three active transfers; retry later");
         const auto model = req.value("model").toMap();
         const auto record = req.value("record").toMap();
@@ -76,7 +76,8 @@ Map Downloads::command(const Map &req) {
         lastError.clear();
         const bool update = action=="update" || draft;
         bool queued;
-        if (selection) queued = library->enqueueRecord(record);
+        if (action=="repair") queued=library->repair(id,req.value("paths").toStringList(),proxy.toString());
+        else if (selection) queued = library->enqueueRecord(record);
         else if (draft)
             queued = library->enqueueDraftUpdate(id,req.value("metadata").toMap(),base,proxy,req.value("choice").toMap());
         else if (update) queued = library->enqueueUpdate(model,base,proxy);

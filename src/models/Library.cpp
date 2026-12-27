@@ -1,3 +1,4 @@
+#include "ModelHealth.h"
 #include "Library.h"
 #include "DraftFiles.h"
 #include "Removal.h"
@@ -47,7 +48,10 @@ class ModelBackup {
         for (const auto &v : model.value("files").toList()) {
             const auto rel = filePath(v.toMap());
             const QFileInfo src(dir + "/" + rel), dst(staged + "/" + rel);
-            if (!under(dir, rel) || !src.isFile() || !QDir().mkpath(dst.absolutePath()))
+            if (!under(dir, rel)) return false;
+            // Preserve all existing files, even if the prior installation was incomplete.
+            if (!src.exists()) continue;
+            if (!src.isFile() || !QDir().mkpath(dst.absolutePath()))
                 return false;
             std::error_code error;
             std::filesystem::create_hard_link(src.filesystemFilePath(), dst.filesystemFilePath(), error);
@@ -122,6 +126,8 @@ static QString fingerprint(const Map &model) {
 static Map downloadRecord(const Map &model) {
     Map record{{"key",idOf(model)}};
     if (model.contains("downloadProxyOverride")) record["downloadProxyOverride"] = model.value("downloadProxyOverride");
+    if (model.contains("repairPaths")) record["repairPaths"]=model.value("repairPaths");
+    if (model.contains("selectedUpdates")) record["selectedUpdates"]=model.value("selectedUpdates");
     if (model.contains("draftPackage"))
         record["package"] = DraftFiles::metadata(model.value("draftPackage").toMap());
     if (model.value("componentOnly").toBool()) {
@@ -164,6 +170,7 @@ bool Library::enqueueRecord(const Map &record) {
     const auto route = DownloadRoute::resolve(record.value("downloadProxyOverride"));
     if (delegated || key.isEmpty() || route.isEmpty() || transfer.contains(key) ||
         (!restoring && record.value("base") != fingerprint(installed))) return false;
+    if (record.contains("repairPaths")) return repair(key,record.value("repairPaths").toStringList(),route);
     if (record.contains("draftUpdate"))
         return enqueueDraftUpdate(key,record.value("draftUpdate").toMap(),record.value("draftBase").toString(),route,record.value("draftChoice").toMap());
     const auto metadata = record.value("package").toMap();
@@ -181,7 +188,7 @@ bool Library::enqueueRecord(const Map &record) {
     auto model = parsed.first().toMap();
     const bool addingVision = !installed.isEmpty() && !installed.value("image").toBool() && model.value("image").toBool();
     if (!installed.isEmpty() && !addingVision) {
-        const auto plan = modelUpdate(installed,parsed);
+        const auto plan = ModelHealth::selectFiles(installed,modelUpdate(installed,parsed),record.value("selectedUpdates").toStringList());
         if (plan.value("names").toStringList().isEmpty()) return false;
         model = plan.value("model").toMap();
     } else if (idOf(model)!=key) return false;
@@ -200,7 +207,7 @@ bool Library::enqueueRecord(const Map &record) {
         model["family"] = model.value("repo").toString().section('/',-1);
     const auto draft = installed.isEmpty() ? record.value("draft").toString() : installed.value("draft").toString();
     if (draft.isEmpty()) model.remove("draft");
-    else if (draftReady(draft)) model["draft"] = draft;
+    else if (model.contains("selectedUpdates") || draftReady(draft)) model["draft"] = draft;
     else {
         const auto pkg = draftPackage(metadata,metadata.value("id").toString(),draft);
         if (pkg.isEmpty() || !DraftFiles::validFolder(draft) || !QDir(root()+"/"+draft).isEmpty()) return false;
@@ -441,32 +448,70 @@ void Library::check(QString id) {
         emit changed();
     });
 }
-void Library::verify(QString id) {
-    if (waiting || transfer.busy())
-        return;
-    const auto model = find(id);
-    if (model.value("managedExternally").toBool())
-        return;
-    auto files = model.value("files").toList();
-    if (files.isEmpty())
-        return;
-    note("正在校验 SHA-256…", true);
-    auto *w = new QFutureWatcher<QString>(this);
-    connect(w, &QFutureWatcher<QString>::finished, this, [this, w] {
-        QString err = w->result();
-        w->deleteLater();
-        note(err.isEmpty() ? "SHA-256 校验通过" : "校验失败 · " + err);
+Map Library::health(QString id,QString engine,Map options) const {
+    return ModelHealth::report(find(id),engine,false,options);
+}
+List Library::bindings(QString id) const {return ModelHealth::bindingsFor(find(id));}
+void Library::verify(QString id,QString engine) {
+    if (waiting || transfer.busy()) return;
+    auto model=find(id);
+    if (model.isEmpty() || model.value("managedExternally").toBool()) return;
+    note("正在校验 SHA-256…",true);
+    auto *watch=new QFutureWatcher<Map>(this);
+    connect(watch,&QFutureWatcher<Map>::finished,this,[this,watch]{
+        auto report=watch->result();
+        watch->deleteLater();
+        note(report.value("issues").toInt()?"发现异常，请查看文件状态":"文件检查完成");
+        emit changed();
         emit message(notice);
     });
-    w->setFuture(QtConcurrent::run([files, dir = root()]() -> QString {
-        for (auto f : files) {
-            auto m = f.toMap();
-            QString rel = filePath(m);
-            if (!under(dir, rel) || sha(dir + "/" + rel) != m["sha256"].toString())
-                return rel.section('/', -1);
-        }
-        return {};
+    watch->setFuture(QtConcurrent::run([model,engine]{ return ModelHealth::report(model,engine,true); }));
+}
+void Library::locate(QString id,QString relative,QUrl file) {
+    if (waiting || transfer.busy() || !file.isLocalFile()) return;
+    const auto model=find(id);
+    note("正在校验 SHA-256…",true);
+    auto *watch=new QFutureWatcher<bool>(this);
+    connect(watch,&QFutureWatcher<bool>::finished,this,[this,watch]{
+        const bool ok=watch->result();
+        watch->deleteLater();
+        note(ok?"已恢复文件":"文件不匹配或正在使用，原文件已保留");
+        emit changed();
+        emit message(notice);
+    });
+    watch->setFuture(QtConcurrent::run([model,relative,file,own=!delegated]{
+        return ModelHealth::restoreLocal(model,relative,file.toLocalFile(),own);
     }));
+}
+bool Library::repair(QString id,QStringList paths,QString route) {
+    auto m=find(id);
+    const auto allowed=ModelHealth::report(m,{}).value("repair").toStringList();
+    if (paths.isEmpty() || paths.removeDuplicates() || transfer.contains(id) || waiting ||
+        DownloadRoute::resolve(route).isEmpty() || (!restoring && (restricted(id) || ModelRemoval::filesInUse(m)))) return false;
+    List files;
+    for (auto v:m.value("files").toList()) {
+        auto f=v.toMap();
+        auto rel=filePath(f);
+        if (!paths.contains(rel)) continue;
+        if (!allowed.contains(rel) || registered(rel,id)) {
+            emit message("文件已变化或被共享，请重新检查");
+            return false;
+        }
+        f["url"]=mirror+m.value("repo").toString()+"/resolve/"+f.value("revision",m.value("revision")).toString()+"/"+rel.section('/',2);
+        files<<f;
+    }
+    if (files.size()!=paths.size()) return false;
+    m["repairPaths"]=paths;
+    m["downloadProxyOverride"]=route;
+    enqueue(m,files);
+    return delegated || transfer.contains(id);
+}
+void Library::updateFiles(QString id,QStringList names,QString route) {
+    const auto plan=ModelHealth::selectFiles(find(id),updates.value(id).toMap(),names);
+    if (plan.isEmpty() || find(id).isEmpty()) return;
+    auto m=plan.value("model").toMap();
+    m["downloadProxyOverride"]=route;
+    prepare(m);
 }
 bool Library::registered(const QString &rel, QString except) const {
     for (auto v : items) {
@@ -533,11 +578,11 @@ bool Library::enqueueUpdate(const Map &selected, const QString &base, const QVar
     const auto route = DownloadRoute::resolve(proxy);
     if (local.isEmpty() || transfer.contains(id) || route.isEmpty()) return false;
     // Rebuild trusted paths and URLs. Preserve local identity, settings and components.
-    const auto plan = modelUpdate(local,parse(downloadMetadata(selected)));
+    const auto plan = ModelHealth::selectFiles(local,modelUpdate(local,parse(downloadMetadata(selected))),selected.value("selectedUpdates").toStringList());
     if (plan.value("base")!=base || plan.value("names").toStringList().isEmpty()) return false;
     auto updated = plan.value("model").toMap();
     updated["downloadProxyOverride"] = route;
-    if (!updated.value("draft").toString().isEmpty() && !draftReady(updated.value("draft").toString())) {
+    if (!updated.contains("selectedUpdates") && !updated.value("draft").toString().isEmpty() && !draftReady(updated.value("draft").toString())) {
         emit message("本地草稿模型不可用，请先检查已关联的组件");
         return false;
     }
@@ -608,6 +653,7 @@ void Library::prepare(Map m, bool visionOnly) {
             emit message("目标路径无效");
             return;
         }
+        if (m.contains("selectedUpdates") && !m.value("selectedUpdates").toStringList().contains(rel.section('/',2))) continue;
         if (QFileInfo::exists(root() + "/" + rel)) {
             bool match = false;
             for (auto reg : items)
@@ -631,7 +677,7 @@ void Library::prepare(Map m, bool visionOnly) {
                    rel.section('/', 2);
         files << f;
     }
-    if (restoring || m.contains("draftPackage")) {
+    if (restoring || m.contains("draftPackage") || m.contains("selectedUpdates")) {
         enqueue(m, files + m.value("draftPackage").toMap().value("files").toList());
         return;
     }
@@ -677,6 +723,10 @@ void Library::fetchDraft(Map m, List files) {
     });
 }
 void Library::enqueue(Map model, List files) {
+    if (DraftFiles::incompatible(model.value("draftPackage").toMap(),model.value("reuseDraft").toBool())) {
+        emit message("当前工具版本不支持该草稿模型");
+        return;
+    }
     // Temporary files are keyed by URL. Never let two writers own the same part.
     for (auto v : transfer.tasks()) {
         auto *other = v.value<Transfer *>();
@@ -725,6 +775,8 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
         });
         return;
     }
+    const bool repairing=m.remove("repairPaths")>0;
+    m.remove("selectedUpdates");
     const auto id = idOf(m);
     const bool standalone = m.value("componentOnly").toBool();
     const auto package = m.take("draftPackage").toMap();
@@ -757,13 +809,13 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
     next << m;
     const auto dir = root();
     ModelBackup previous;
-    if (!old.isEmpty() && !staged.isEmpty() && !previous.prepare(old, dir)) {
+    if (!repairing && !old.isEmpty() && !staged.isEmpty() && !previous.prepare(old, dir)) {
         task.complete(false, "无法备份上一版，请检查原文件和备份目录是否完整并支持同盘硬链接");
         return;
     }
     QStringList installed;
     QList<QPair<QString, QString>> backups;
-    auto rollback = [&] {
+    auto rollback = [&](const QString &error = "安装失败，请检查权限、文件冲突与磁盘空间") {
         previous.undo();
         for (auto v : staged) {
             auto f = v.toMap();
@@ -773,7 +825,7 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
         }
         for (auto [p, b] : backups)
             QFile::rename(b, p);
-        task.complete(false, "安装失败，请检查权限、文件冲突与磁盘空间");
+        task.complete(false,error);
     };
     for (auto v : staged) {
         auto f = v.toMap();
@@ -796,6 +848,12 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
             return;
         }
         installed << dest;
+    }
+    // Recheck the complete config before publishing a binding. Hub metadata
+    // may omit fields and the tool can change while a transfer is running.
+    if (DraftFiles::incompatible(package,true)) {
+        rollback("当前工具版本不支持该草稿模型");
+        return;
     }
     QString manifest;
     if (!reuse && !package.isEmpty()) {
@@ -835,6 +893,12 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
         return;
     }
     auto prefs = settings();
+    if (repairing) {
+        for (auto pair:backups) QFile::remove(pair.second);
+        task.complete(true);
+        emit changed();
+        return;
+    }
     if (!previous.publish() || !write("config/profiles/" + id + ".json", profile(m)) ||
         !write("config/models.json", {{"models", next}})) {
         if (!manifest.isEmpty()) QFile::remove(manifest);

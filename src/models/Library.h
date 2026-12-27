@@ -38,7 +38,7 @@ class Library : public QObject {
     Q_INVOKABLE void verifyDraft(QString folder);
     Q_INVOKABLE QString draftFolder(QVariantMap model, QString engine) const;
     Q_INVOKABLE void unlinkDraft(QString id,QString engine);
-    void bindDraft(QString id,QString folder,QString engine="splash");
+    Q_INVOKABLE void bindDraft(QString id,QString folder,QString engine="splash");
     Q_INVOKABLE void removeDraft(QString folder);
     Q_INVOKABLE void refreshDrafts() { emit draftsChanged(); }
     Q_INVOKABLE QString suggestedDraft(QString family) const;
@@ -65,7 +65,12 @@ class Library : public QObject {
     bool checkingCards() const { return cards.busy(); }
     bool cardsCoolingDown() const { return cards.coolingDown(); }
     Q_INVOKABLE void check(QString id);
-    Q_INVOKABLE void verify(QString id);
+    Q_INVOKABLE void verify(QString id, QString engine = {});
+    Q_INVOKABLE QVariantMap health(QString id,QString engine,QVariantMap options = {}) const;
+    Q_INVOKABLE QVariantList bindings(QString id) const;
+    Q_INVOKABLE void locate(QString id,QString relative,QUrl file);
+    Q_INVOKABLE bool repair(QString id,QStringList paths,QString route);
+    Q_INVOKABLE void updateFiles(QString id,QStringList names,QString route);
     bool enqueueDraftUpdate(const QString &id, const QVariantMap &metadata, const QString &base, const QVariant &proxy, const QVariantMap &choice = {});
     bool enqueueUpdate(const QVariantMap &selected, const QString &base, const QVariant &proxy);
     bool enqueueVerified(const QVariantMap &selected, const QVariant &proxy);

@@ -14,6 +14,9 @@ inline int reportChecks(const List &results, bool engines = false) {
             ++errors;
             status = json ? "error" : tr("Failed","检查失败");
             detail = row.value("error").toString();
+        } else if (row.value("compatibility")=="incompatible") {
+            status = json ? "incompatible" : tr("Incompatible","版本不兼容");
+            detail = row.value("reason").toString();
         } else if (!row.contains("available")) {
             ++unknown;
             status = json ? "unknown" : tr("Unknown","无法判断");

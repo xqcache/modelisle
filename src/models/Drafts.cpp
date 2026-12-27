@@ -1,4 +1,5 @@
 #include "Library.h"
+#include "ModelHealth.h"
 #include "DraftFiles.h"
 #include "DraftSources.h"
 #include "Removal.h"
@@ -48,9 +49,11 @@ List Library::drafts() const {
         qint64 bytes = 0;
         for (const auto &name : payload(info)) bytes += QFileInfo(root + "/" + folder + "/" + name).size();
         if (!bytes && info.isEmpty() && references(items, folder).isEmpty()) continue;
-        result << Map{{"folder",folder},{"name",info.value("repo",dir)},{"repo",info.value("repo",suggestedDraft(dir))},
+        Map row{{"folder",folder},{"name",info.value("repo",dir)},{"repo",info.value("repo",suggestedDraft(dir))},
                       {"engine",info.value("engine","splash")},{"revision",info.value("revision","")},{"ready",draftReady(folder)},{"bytes",bytes},
                       {"references",references(items,folder)}};
+        row.insert(DraftFiles::compatibility(info,true));
+        result<<row;
     }
     return result;
 }
@@ -148,6 +151,10 @@ bool Library::enqueueDraftUpdate(const QString &id, const Map &remote, const QSt
     }
     const auto plan = DraftFiles::updatePlan(model,remote,choice);
     if (plan.value("base")!=base || !plan.value("available").toBool()) return false;
+    if (DraftFiles::incompatible(plan.value("target").toMap(),plan.value("reuse").toBool())) {
+        emit message("当前工具版本不支持该草稿模型");
+        return false;
+    }
     startDraft(plan.value("target").toMap(),model,route,plan);
     return transfer.contains(id);
 }
@@ -197,36 +204,13 @@ QString Library::draftFolder(Map model,QString engine) const { return binding(mo
 void Library::unlinkDraft(QString id,QString engine) { bindDraft(id,{},engine); }
 
 void Library::bindDraft(QString id, QString folder,QString engine) {
-    if (format(engine).isEmpty() || ModelRemoval::restricted(id)) return;
-    QLockFile writer(path("run/studio.lock"));
-    if (!acquireWriter(writer)) return;
-    Guard guard;
-    auto next = items;
-    if (!guard.locked || waiting || transfer.busy() || read("config/models.json").value("models").toList() != items ||
-        (!folder.isEmpty() && (!draftReady(folder) || manifest(folder).value("engine","splash")!="splash"))) {
+    if (waiting || submitting() || transfer.busy() ||
+        !ModelHealth::setBinding(find(id),engine,folder,!delegated)) {
         emit message("组件不可用或有任务正在进行");
         return;
     }
-    for (const auto &tool : Registry::tools) {
-        if (!QFileInfo::exists(path(tool.record()))) continue;
-        const auto running = read(tool.record()).value("key").toString();
-        if (running.isEmpty() || running == id) {
-            emit message("请先停止正在使用该模型的服务");
-            return;
-        }
-    }
-    for (auto &v : next) {
-        auto m = v.toMap();
-        if (id.isEmpty() || idOf(m) != id) continue;
-        bindTo(m,engine,folder);
-        v = m;
-        if (!write("config/models.json",{{"models",next}})) break;
-        items = next;
-        emit changed();
-        emit message(folder.isEmpty() ? "已解除关联，保留共享文件" : "已关联 DFlash2，请在 Splash 启动参数中确认开关");
-        return;
-    }
-    emit message("无法保存模型关联");
+    refreshCatalogFromDisk();
+    emit message(folder.isEmpty() ? "已解除关联，保留共享文件" : "已关联 DFlash2");
 }
 
 void Library::removeDraft(QString folder) {
