@@ -1,154 +1,27 @@
-name: Portable release
+name: Windows transfer diagnostics
 on:
   push:
     branches: ['build/v0.4.1']
 permissions:
   contents: read
-concurrency: portable-release-${{ github.sha }}
-env:
-  QT_VERSION: '6.8.3'
 jobs:
-  checks:
-    uses: ./.github/workflows/cli.yml
-    permissions:
-      contents: read
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            arch: clang_64
-            label: macOS-arm64
-          - os: windows-2022
-            arch: win64_msvc2022_64
-            label: Windows-x64
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+  transfer:
+    runs-on: windows-2022
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 702677946b8ee93aa42f2384a494fe3581ef28de
           persist-credentials: false
       - uses: jurplel/install-qt-action@v4
         with:
-          version: ${{ env.QT_VERSION }}
-          arch: ${{ matrix.arch }}
-          modules: qtpdf qtimageformats
+          version: '6.8.3'
           cache: true
-      - name: Prepare portable folder and Qt licenses
-        shell: bash
-        run: |
-          set -eu
-          version=$(awk '/^project\(ModelIsle VERSION/ {print $3}' CMakeLists.txt)
-          echo "PACKAGE=ModelIsle-$version-${{ matrix.label }}-Portable" >> "$GITHUB_ENV"
-          mkdir -p portable/licenses
-          for license in LGPL-3.0-only GPL-3.0-only; do
-            curl -fsSL --retry 3 "https://raw.githubusercontent.com/qt/qtbase/v6.8.3/LICENSES/$license.txt" -o "portable/licenses/$license.txt"
-          done
-          echo 'Qt ${{ env.QT_VERSION }}, Copyright The Qt Company Ltd. and other contributors. Dynamically linked under LGPLv3. Sources: https://download.qt.io/archive/qt/ Third-party notices: https://doc.qt.io/qt-6/licenses-used-in-qt.html' > portable/licenses/Qt.txt
-      - name: Build, sign and verify macOS bundle
-        if: runner.os == 'macOS'
-        run: |
-          # Qt 6.8 links AGL, which Apple removed from the macOS 26 SDK.
-          export DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer
-          xcrun --sdk macosx --show-sdk-version
-          test "$(uname -m)" = arm64
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_TESTING=OFF
-          cmake --build build --target studio --parallel 3
-          cmake --install build --prefix "$PWD/portable"
-          unset QT_PLUGIN_PATH QML2_IMPORT_PATH QML_IMPORT_PATH
-          for helper in modelisle modelisled; do
-            "$PWD/portable/ModelIsle.app/Contents/Helpers/$helper" --version | grep -E ' 0\.4\.1$'
-          done
-          export MODELISLE_HOME="$RUNNER_TEMP/language-check"
-          cli="$PWD/portable/ModelIsle.app/Contents/Helpers/modelisle"
-          "$cli" config set language zh-CN
-          "$cli" --help > "$RUNNER_TEMP/zh-help.txt"
-          grep -F '用法' "$RUNNER_TEMP/zh-help.txt"
-          "$cli" config set language en-US
-          "$cli" --help > "$RUNNER_TEMP/en-help.txt"
-          grep -F 'Usage:' "$RUNNER_TEMP/en-help.txt"
-          sh scripts/smoke.sh "$PWD/portable/ModelIsle.app" "$RUNNER_TEMP/smoke"
-          ditto -c -k --keepParent portable "$PACKAGE.zip"
-      - name: Build and verify Windows portable app
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=OFF
-          cmake --build build --config Release --target studio --parallel 4
-          cmake --install build --config Release --prefix "$PWD/portable"
-          $exe = "$PWD/portable/ModelIsle.exe"
-          windeployqt --release --qmldir qml --no-translations --no-compiler-runtime $exe
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
-          Copy-Item "$($crt.FullName)\*.dll" portable
-          # Keep the CLI in bin so its name cannot collide with the desktop executable.
-          windeployqt --release --no-plugins --no-translations --no-compiler-runtime "$PWD/portable/bin/modelisle.exe" "$PWD/portable/bin/modelisled.exe"
-          Copy-Item "$($crt.FullName)\*.dll" portable/bin
-          Set-Content -Encoding ascii portable/bin/qt.conf "[Paths]`nPrefix = ..`nPlugins = ."
-          $plugins = qtpaths --query QT_INSTALL_PLUGINS
-          foreach ($dll in 'platforms/qwindows','platforms/qoffscreen','tls/qschannelbackend','sqldrivers/qsqlite','imageformats/qjpeg','imageformats/qtiff','imageformats/qwebp','imageformats/qsvg') {
-            $target = "portable/$dll.dll"
-            New-Item -Force -ItemType Directory (Split-Path $target) | Out-Null
-            Copy-Item "$plugins/$dll.dll" $target -Force
-          }
-          $env:QT_PLUGIN_PATH = $env:QML_IMPORT_PATH = $env:QML2_IMPORT_PATH = $null
-          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-          $env:QT_QPA_PLATFORM = 'offscreen'
-          $env:QT_QUICK_BACKEND = 'software'
-          $env:MODELISLE_HOME = "$env:RUNNER_TEMP/home"
-          $env:LLM_STUDIO_SHOTS = "$env:RUNNER_TEMP/shots"
-          New-Item -ItemType Directory $env:LLM_STUDIO_SHOTS | Out-Null
-          $env:QT_FORCE_STDERR_LOGGING = '1'
-          foreach ($helper in "modelisle", "modelisled") {
-            $reported = & "$PWD/portable/bin/$helper.exe" --version
-            Write-Host $reported
-            if ($reported -notmatch ' 0\.4\.1$') { throw "Invalid helper version" }
-          }
-          $cli = "$PWD/portable/bin/modelisle.exe"
-          & $cli config set language en-US
-          if ((& $cli --help | Out-String) -notmatch 'Usage:') { throw "English help unavailable" }
-          & $cli config set language zh-CN
-          if ((& $cli config get language --json | ConvertFrom-Json).value -ne 'zh-CN') { throw "Language setting not saved" }
-          $process = Start-Process $exe -Wait -PassThru -RedirectStandardError "$env:RUNNER_TEMP/portable.log"
-          Get-Content "$env:RUNNER_TEMP/portable.log"
-          if ($process.ExitCode -ne 0 -or (Get-ChildItem "$env:LLM_STUDIO_SHOTS/*.png").Count -ne 11 -or !(Test-Path "$env:MODELISLE_HOME/data/studio.db")) { throw "Portable startup failed ($($process.ExitCode))" }
-          Compress-Archive -Path portable -DestinationPath "$env:PACKAGE.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.label }}
-          path: '*.zip'
-          if-no-files-found: error
-  release:
-    if: github.ref == 'refs/heads/build/v0.4.1'
-    needs: [build, checks]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 702677946b8ee93aa42f2384a494fe3581ef28de
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          merge-multiple: true
-          path: dist
-      - name: Publish both packages and checksums
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(awk '/^project\(ModelIsle VERSION/ {print $3}' CMakeLists.txt)
-          test "$(gh api repos/$GITHUB_REPOSITORY/commits/main --jq .sha)" = "702677946b8ee93aa42f2384a494fe3581ef28de"
-          test "$version" = "0.4.1"
-          cd dist
-          test -s "ModelIsle-$version-macOS-arm64-Portable.zip"
-          test -s "ModelIsle-$version-Windows-x64-Portable.zip"
-          for file in *.zip; do unzip -tq "$file"; done
-          sha256sum *.zip | tee SHA256SUMS.txt
-          gh release create "v$version" --target "702677946b8ee93aa42f2384a494fe3581ef28de" --title "ModelIsle $version" --notes-file "../docs/releases/$version.md" *.zip SHA256SUMS.txt
-          test "$(gh api repos/$GITHUB_REPOSITORY/releases/latest --jq .tag_name)" = "v$version"
-          gh release view "v$version" --json url,assets,isDraft,isPrerelease,tagName
+          modules: qtpdf qtimageformats
+      - run: |
+          cmake -S . -B desktop -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=/Od /DNDEBUG /MP4" -DBUILD_TESTING=ON -DSTUDIO_BUILD_GUI=ON
+          cmake --build desktop --config Release --target transfer_test --parallel 3
+      - run: |
+          $env:QT_FORCE_STDERR_LOGGING='1'
+          $p = Start-Process -FilePath .\desktop\Release\transfer_test.exe -ArgumentList '-o','transfer.txt,txt','-v1' -NoNewWindow -PassThru -Wait
+          Get-Content transfer.txt
+          exit $p.ExitCode
