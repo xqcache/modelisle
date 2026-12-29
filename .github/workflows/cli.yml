@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: 702677946b8ee93aa42f2384a494fe3581ef28de
           persist-credentials: false
       - uses: jurplel/install-qt-action@v4
         with:
