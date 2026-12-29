@@ -1,4 +1,5 @@
 #include "Routes.h"
+#include "engine/ChatStream.h"
 #include "Client.h"
 #include "ModelNames.h"
 #include "core/History.h"
@@ -115,7 +116,7 @@ void chat(const Map &info, QString prompt, bool temporary) {
                 send(stdout,interactive ? QString(token).remove(unsafe).toUtf8() : token.toUtf8());
             }
         },[]{return false;});
-        if (json || bordered) print({{"model",info.value("model")},{"answer",answer}},{});
+        if (json || bordered) print({{"model",info.value("model")},{"answer",answer},{"complete",true},{"finishReason","stop"}},{});
         else send(stdout,"\n");
         if (interactive && !temporary && !answer.isEmpty() &&
             !History::append(engine,key,session,prompt,answer,false))
@@ -146,24 +147,21 @@ QString streamReply(const Map &info, const QJsonArray &messages,
     auto *r = net.post(req,QJsonDocument(body).toJson(QJsonDocument::Compact));
     QEventLoop loop;
     QString answer;
-    bool complete = false;
+    ChatStream output;
+    bool stopped = false;
     auto consume = [&] {
-        while (r->canReadLine()) {
-            auto line = r->readLine().trimmed();
-            if (!line.startsWith("data:")) continue;
-            auto data = line.mid(5).trimmed();
-            if (data == "[DONE]") { complete = true; continue; }
-            const auto a = QJsonDocument::fromJson(data).object()["choices"].toArray();
-            if (a.isEmpty()) continue;
-            const auto choice = a.first().toObject();
-            const auto token = choice["delta"].toObject()["content"].toString();
-            if (choice["finish_reason"].isString()) complete = true;
+        while (r->canReadLine() || (r->isFinished() && r->isOpen() && r->bytesAvailable()>0)) {
+            const auto event = output.read(r->readLine().trimmed());
+            const auto choices = event.value("choices").toArray();
+            if (choices.isEmpty()) continue;
+            const auto token = choices.first().toObject()["delta"].toObject()["content"].toString();
+            if (token.isEmpty()) continue;
             answer += token;
             emitToken(token);
         }
     };
     QTimer timer;
-    QObject::connect(&timer,&QTimer::timeout,&loop,[&]{ if (canceled || abort()) r->abort(); });
+    QObject::connect(&timer,&QTimer::timeout,&loop,[&]{ if (canceled || abort()) { stopped=true; r->abort(); } });
     timer.start(100);
     QTimer heartbeat;
     QObject::connect(&heartbeat,&QTimer::timeout,&loop,[&]{ Ipc::call({{"op","touch"},{"id",id}}); });
@@ -173,9 +171,22 @@ QString streamReply(const Map &info, const QJsonArray &messages,
     if (!r->isFinished()) loop.exec();
     consume();
     r->deleteLater();
-    if (canceled) fail(130,"Canceled");
-    if (r->error()) fail(1,r->errorString());
-    if (!complete) fail(1,"Incomplete chat stream");
+    if (canceled || stopped || r->error() || !output.complete()) {
+        QString reason=output.reason, message;
+        if (canceled || stopped) {
+            reason="canceled";
+            message=tr("Canceled","已取消");
+        } else if (reason=="length") message=tr("Output token limit reached","已达到输出上限");
+        else if (output.failed()) message=tr("Generation failed: ","生成失败 · ") +
+            (output.error.isEmpty()?reason:output.error);
+        else {
+            reason="interrupted";
+            message=r->error()?r->errorString():tr("Incomplete chat stream","生成中断 · 服务未发送结束事件");
+        }
+        if (!json && !bordered && !answer.isEmpty()) send(stdout,"\n");
+        throw Failure{reason=="canceled"?130:1,message.remove(QRegularExpression("[\\x00-\\x1f\\x7f-\\x9f]")),
+                      {{"complete",false},{"finishReason",reason},{"partial",answer},{"model",info.value("model")}}};
+    }
     return answer;
 }
 

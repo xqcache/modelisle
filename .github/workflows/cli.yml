@@ -5,19 +5,20 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
   headless:
     concurrency:
-      group: cli-${{ github.ref }}-${{ matrix.os }}
+      group: cli-${{ github.workflow }}-${{ github.ref }}-${{ matrix.os }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,8 +43,9 @@ jobs:
           fixture=$(find build -type f \( -name daemon_fixture -o -name daemon_fixture.exe \) -print)
           test -n "$fixture"
           python -IB tests/daemon_smoke.py "stage/bin/modelisle${{ runner.os == 'Windows' && '.exe' || '' }}" "$fixture"
-      - name: Verify existing desktop target still links
+      - name: Build desktop and run the isolated GUI regression suite
         if: runner.os != 'Linux'
         run: |
-          cmake -S . -B desktop -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=${{ runner.os == 'Windows' && '/Od /DNDEBUG /MP4' || '-O1 -DNDEBUG' }}" -DBUILD_TESTING=OFF -DSTUDIO_BUILD_GUI=ON
-          cmake --build desktop --config Release --target studio --parallel 3
+          cmake -S . -B desktop -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS_RELEASE=${{ runner.os == 'Windows' && '/Od /DNDEBUG /MP4' || '-O1 -DNDEBUG' }}" -DBUILD_TESTING=ON -DSTUDIO_BUILD_GUI=ON
+          cmake --build desktop --config Release --target studio core_tests chat_tests transfer_test ui_tests --parallel 3
+          ctest --test-dir desktop -C Release --output-on-failure --no-tests=error --timeout 360 -R "^(core_tests|chat_tests|transfer_test|ui_tests)$"

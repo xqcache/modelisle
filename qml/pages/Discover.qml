@@ -316,7 +316,7 @@ ColumnLayout {
             selectVersion(advice.index)
             vision = !local && advice.vision
             draft = offerDraft && !!win.engine.supportsDraft && !!advice.draft
-            projector = advice.projector
+            if (vision) projector = advice.projector
             quants.reveal(selected)
         }
         padding: 22
@@ -332,8 +332,8 @@ ColumnLayout {
         readonly property bool offerDraft: !local && !win.windows && !!entry.draft
         function selectVersion(i) {
             selected = i;
-            projector = 0;
-            vision = !local && !!entry.image;
+            projector = entry.confirmProjector ? -1 : 0;
+            vision = !local && !!entry.image && !entry.confirmProjector;
             draft = false;
         }
         background: Card {}
@@ -376,7 +376,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 objectName: "downloadVision"
                 visible: !variants.local || !!variants.entry.canAddVision
-                enabled: !!variants.entry.image
+                enabled: variants.projections.length > 0
                 label: variants.local ? qsTr("补充视觉投影（复用已下载的权重）") : qsTr("附带视觉投影")
                 toggle: true
                 value: variants.vision
@@ -390,6 +390,7 @@ ColumnLayout {
                 visible: variants.vision && variants.projections.length > 0
                 model: variants.projections.map(f => f.path.split("/").slice(2).join("/"))
                 currentIndex: variants.projector
+                displayText: currentIndex < 0 ? qsTr("请选择当前模型的视觉投影") : currentText
                 onActivated: i => variants.projector = i
             }
             Option {
@@ -416,6 +417,7 @@ ColumnLayout {
                 LabelText {
                     Layout.fillWidth: true
                     text: variants.entry.localStatus ? win.ui(variants.entry.localStatus) + qsTr("，请在本地模型中检查更新")
+                          : variants.vision && variants.projector < 0 ? qsTr("请选择当前模型的视觉投影")
                           : variants.addVision ? qsTr("仅补充视觉投影　") + win.pretty(variants.projections[variants.projector].size)
                           : variants.entry.installed ? qsTr("主权重已下载，无需重复下载")
                           : qsTr("所选文件　") + win.pretty(variants.selectionBytes) + " · " + win.pictures.estimate(variants.selectionBytes)
@@ -426,7 +428,7 @@ ColumnLayout {
                     glyph: "download"
                     kind: "major"
                     objectName: "startDownload"
-                    enabled: downloadRoute.valid && !!variants.entry.id && (!variants.local || variants.addVision) && !transfer.tasks.some(t => t.status.id === variants.entry.id) && !library.busy
+                    enabled: downloadRoute.valid && (!variants.vision || !!variants.projections[variants.projector]) && !!variants.entry.id && (!variants.local || variants.addVision) && !transfer.tasks.some(t => t.status.id === variants.entry.id) && !library.busy
                     onClicked: {
                         library.install(variants.selected, variants.vision, variants.projector, variants.draft, downloadRoute.route);
                         variants.close();

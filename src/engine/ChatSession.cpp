@@ -228,7 +228,7 @@ bool ChatSession::send(QString prompt, QUrl attachment) {
     reasoning.clear();
     result = "等待模型输出";
     pending.clear();
-    done = false;
+    output = {};
     auto request = chatRequest;
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setRawHeader("Accept", "text/event-stream");
@@ -257,15 +257,15 @@ void ChatSession::postChat(QNetworkRequest request, QByteArray body) {
     connect(reply, &QNetworkReply::readyRead, this, [this, reply] { consume(reply); });
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         consume(reply);
-        if (reply->error() != QNetworkReply::NoError ||
-            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) {
+        if (!output.failed() && (reply->error() != QNetworkReply::NoError ||
+            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200)) {
             const auto body = reply->isOpen() ? reply->readAll() : QByteArray();
             const auto error = replyError(reply, QJsonDocument::fromJson(body).object());
             result = "生成失败 · " + error;
             visionResult(error);
-        } else if (!done && !result.startsWith("生成失败")) {
+        } else if (!output.complete() && !output.failed()) {
             result = "生成中断 · 服务未发送结束事件";
-        } else if (done && !result.startsWith("生成失败")) {
+        } else if (output.complete()) {
             if (imageTurn && chatParameters.value("ocr").toBool())
                 conversation = {};
             conversation.append(turn);
@@ -298,22 +298,17 @@ void ChatSession::consume(QNetworkReply *reply) {
     if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200)
         return;
     pending += reply->readAll();
+    if (reply->isFinished() && !pending.isEmpty() && !pending.endsWith('\n')) pending+='\n';
     qsizetype offset = 0, end;
     while ((end = pending.indexOf('\n', offset)) >= 0) {
         const auto line = pending.mid(offset, end - offset).trimmed();
         offset = end + 1;
         if (!line.startsWith("data:"))
             continue;
-        const auto data = line.mid(5).trimmed();
-        if (data == "[DONE]") {
-            done = true;
-            continue;
-        }
-        const auto event = QJsonDocument::fromJson(data).object();
-        if (event.contains("error")) {
-            const auto error = event.value("error").toObject().value("message").toString();
-            result = "生成失败 · " + error;
-            visionResult(error);
+        const auto event = output.read(line);
+        if (output.reason == "error") {
+            result = "生成失败 · " + output.error;
+            visionResult(output.error);
             continue;
         }
         const auto choices = event.value("choices").toArray();
@@ -332,14 +327,16 @@ void ChatSession::consume(QNetworkReply *reply) {
             answer += chunk;
             reasoning += thought;
             if (!result.startsWith("生成失败")) {
-                result = choice.value("finish_reason") == "length" ? "已达到输出上限" : "正在生成";
+                if (output.reason == "length") result = "已达到输出上限";
+                else if (output.failed()) result = "生成失败 · " + output.reason;
+                else result = "正在生成";
             }
         }
         const auto usage=event.value("usage").toObject();
         const int promptTokens=usage.value("prompt_tokens").toInt();
         outputTokens=usage.value("completion_tokens").toInt(outputTokens);
         if (promptTokens > 0 && !result.startsWith("生成失败"))
-            result = (result == "已达到输出上限" ? result : QString("生成完成")) +
+            result = (output.reason == "length" ? QString("已达到输出上限") : QString("生成完成")) +
                      QString(" · 输入 %1 token").arg(promptTokens);
     }
     pending.remove(0, offset);

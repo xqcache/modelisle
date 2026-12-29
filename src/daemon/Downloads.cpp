@@ -2,6 +2,19 @@
 #include "Protocol.h"
 using namespace Data;
 
+void Downloads::settle(Map row) {
+    const auto key = row.value("operationId").toString();
+    if (key.isEmpty() || outcomes.contains(key)) return;
+    outcomes.insert(key,row);
+    latest[idOf(row)] = key;
+    recent.enqueue(key);
+    while (recent.size()>128) {
+        const auto old=recent.dequeue();
+        const auto id=idOf(outcomes.take(old));
+        if (latest.value(id)==old) latest.remove(id);
+    }
+}
+
 int Downloads::active() const {
     int count = 0;
     if (library) for (auto &v : library->transfer.tasks()) {
@@ -14,7 +27,8 @@ List Downloads::statuses() const {
     List rows;
     if (library) for (const auto &v : library->transfer.tasks()) {
         auto *task = v.value<Transfer *>();
-        rows << failed.value(task->modelId(),task->status());
+        auto state=task->status();
+        rows << outcomes.value(state.value("operationId").toString(),state);
     }
     return rows;
 }
@@ -31,13 +45,6 @@ Map Downloads::snapshot() {
 }
 void Downloads::release() {
     if (library && !active()) {
-        // Library reopens persisted jobs as paused. Keep terminal diagnostics
-        // for watchers without blocking desktop access while nothing runs.
-        for (auto &v : library->transfer.tasks()) {
-            auto *t = v.value<Transfer *>();
-            const auto state = t->status();
-            if (state.value("phase")=="失败") failed.insert(t->modelId(),state);
-        }
         inactive = statuses();
         savedAt = QFileInfo(path("config/downloads.json")).lastModified();
         library.reset();
@@ -46,6 +53,13 @@ void Downloads::release() {
 }
 Map Downloads::command(const Map &req) {
     const auto action = req.value("action").toString();
+    const auto requested = req.value("operationId").toString();
+    const auto modelId = req.value("id").toString();
+    if (action=="status" && !requested.isEmpty() && outcomes.contains(requested)) {
+        const auto row = outcomes.value(requested);
+        if (modelId==idOf(row)) return row;
+        return Ipc::error(4,"Download not found");
+    }
     if (!library) {
         if (!QDir().mkpath(path("config/profiles")) || !QDir().mkpath(path("models")) ||
             !QDir().mkpath(path("cache/downloads")) || !QDir().mkpath(path("run/studio-windows")))
@@ -62,6 +76,7 @@ Map Downloads::command(const Map &req) {
             }
         }
         library = std::make_unique<Library>();
+        QObject::connect(&library->transfer,&Transfer::settled,library.get(),[this](const Map &row){ settle(row); });
         QObject::connect(library.get(),&Library::message,library.get(),[this](QString message) { lastError=message; });
     }
     const bool draft = action=="updateDraft";
@@ -75,6 +90,7 @@ Map Downloads::command(const Map &req) {
         const auto proxy = req.value("proxy");
         lastError.clear();
         const bool update = action=="update" || draft;
+        const auto previous = latest.value(id);
         bool queued;
         if (action=="repair") queued=library->repair(id,req.value("paths").toStringList(),proxy.toString());
         else if (selection) queued = library->enqueueRecord(record);
@@ -86,47 +102,49 @@ Map Downloads::command(const Map &req) {
             if (!lastError.isEmpty()) return Ipc::error(3,lastError);
             return Ipc::error(3,update ? "Model changed or busy. Check again." : "Invalid, existing or conflicting model");
         }
-        failed.remove(id);
-        draftRevisions.remove(id);
-        if (draft || record.contains("draftUpdate")) {
-            const auto choice=selection?record.value("draftChoice"):req.value("choice");
-            draftEngines[id]=choice.toMap().value("engine","splash").toString();
-            const auto revision = (selection?record.value("draftUpdate"):req.value("metadata")).toMap().value("sha").toString();
-            draftRevisions.insert(id,revision);
-            return {{"id",id},{"kind","draft"},{"revision",revision}};
+        QString operation;
+        for (const auto &v : library->transfer.tasks()) {
+            auto *task=v.value<Transfer *>();
+            if (task->modelId()==id) operation=task->status().value("operationId").toString();
         }
-        return {{"id",id}};
+        // Pure local reuse can finish synchronously inside enqueue().
+        if (operation.isEmpty() && latest.value(id)!=previous) operation=latest.value(id);
+        if (operation.isEmpty()) return Ipc::error(3,"Download was not registered");
+        Map result{{"id",id},{"operationId",operation}};
+        if (draft || record.contains("draftUpdate")) {
+            result["kind"]="draft";
+            result["revision"]=(selection?record.value("draftUpdate"):req.value("metadata")).toMap().value("sha");
+        }
+        return result;
     }
     auto id = req.value("id").toString();
     if (action=="list") return {{"items",statuses()}};
     for (const auto &v : library->transfer.tasks()) {
         auto *task = v.value<Transfer *>();
         if (id!=task->modelId()) continue;
+        const auto state = task->status();
+        auto operation = state.value("operationId").toString();
+        if (!requested.isEmpty() && requested!=operation) return Ipc::error(4,"Download not found");
         if (action=="pause") task->pause();
         else if (action=="resume" || action=="retry") {
             if (active()>=3) return Ipc::error(3,"Three active transfers");
-            failed.remove(id);
-            const auto state = task->status();
-            if (state.value("kind")=="draft") {
-                draftRevisions.insert(id,state.value("revision").toString());
-                draftEngines[id]=state.value("engine","splash").toString();
+            if (task->resumable() && outcomes.contains(operation)) {
+                task->renewOperation();
+                operation=task->status().value("operationId").toString();
             }
-            else draftRevisions.remove(id);
             task->resume();
         } else if (action=="cancel") {
-            failed.remove(id);
+            // A failed transfer has a recorded terminal outcome. Canceling
+            // its saved retry must still remove the paused job.
+            if (task->resumable() && outcomes.contains(operation)) {
+                task->renewOperation();
+                operation=task->status().value("operationId").toString();
+            }
             task->cancel();
             if (library->transfer.contains(id)) return Ipc::error(3,"Transfer cannot be canceled during verification");
-            draftRevisions.remove(id);
-            return {{"id",id},{"phase","canceled"}};
         } else if (action!="status") return Ipc::error(2,"Invalid download operation");
-        return failed.value(id,task->status());
+        return outcomes.value(operation,task->status());
     }
-    if (action=="status" && failed.contains(id)) return failed.value(id);
-    if (action=="status" && !library->find(id).isEmpty()) {
-        if (draftRevisions.contains(id))
-            return {{"id",id},{"phase","completed"},{"kind","draft"},{"engine",draftEngines.value(id)},{"revision",draftRevisions.value(id)}};
-        return {{"id",id},{"phase","completed"}};
-    }
+    if (action=="status" && requested.isEmpty() && latest.contains(id)) return outcomes.value(latest.value(id));
     return Ipc::error(4,"Download not found");
 }

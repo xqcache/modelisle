@@ -30,6 +30,7 @@ Popup {
     readonly property var tool: service.engines[selectedEngine] || ({})
     readonly property var kind: tool.kinds?.find(k => k.id === selectedKind) || ({})
     property string key: ""
+    property string originalVersion: ""
     property var target
     function choose(field, dir) {
         target = field;
@@ -59,6 +60,7 @@ Popup {
     }
     function edit(m) {
         key = m.id || "";
+        originalVersion = service.profileVersion(key);
         name.text = m.name || "";
         weights.text = m.model || "";
         selectedEngine = Math.max(0, service.engines.findIndex(t => m.engine ? t.id === m.engine :
@@ -83,7 +85,7 @@ Popup {
             cfg: kind.cfg,
             steps: kind.steps
         };
-        if (service.saveProfile(model)) {
+        if (service.saveProfile(model,originalVersion)) {
             win.imageDraft = {
                 profile: model.id
             };

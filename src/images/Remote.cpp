@@ -28,11 +28,7 @@ void Pictures::share() {
                 if (!watch) emit message(reply.value("error").toString());
                 else if (reply.value("code").toInt()==4) applyRemote({});
             } else {
-                if (request.value("action")=="start") {
-                    settings=read("config/pictures.json");
-                    settings.remove("profiles");
-                    emit catalogChanged();
-                }
+                refreshConfiguration();
                 applyRemote(reply);
             }
             if (!watch) emit changed();

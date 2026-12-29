@@ -3,6 +3,7 @@
 #include "DraftSources.h"
 #include "Removal.h"
 #include "engine/LaunchLog.h"
+#include "engine/ShardView.h"
 
 namespace ModelHealth {
 using namespace Data;
@@ -17,6 +18,10 @@ inline QString label(const QString &s,bool zh) {
         {"installed",{"Installed","已安装"}},{"missing",{"Missing file","文件缺失"}},
         {"unreadable",{"Cannot read","无法读取"}},{"size",{"Wrong size","大小不符"}},
         {"hash",{"Hash mismatch","校验失败"}},{"invalid",{"Invalid path","路径无效"}},
+        {"conflict",{"Shared file needs a different version","其他模型需要不同版本的共享文件"}},
+        {"busy",{"Model file in use","模型文件正在使用"}},
+        {"revision",{"Mixed weight revisions","权重分片版本不一致"}},
+        {"split",{"Mismatched GGUF shards","GGUF 分片不匹配"}},
         {"manifest",{"Incomplete manifest","清单不全"}},{"engine",{"Not installed","未安装"}}};
     return names.contains(s)?names.value(s).at(zh?1:0):s;
 }
@@ -71,6 +76,27 @@ inline Map inspect(Map f,bool verify) {
     f["state"]=state;
     return f;
 }
+// Check registered expectations even when the actual file is missing. A repair
+// can fix one physical file for several models, but it must satisfy every owner.
+inline QString writeBlock(const List &catalog,const Map &file,const QString &owner) {
+    const auto rel=file.value("path").toString();
+    const auto hash=file.value("sha256").toString();
+    for (const auto &row:catalog) {
+        const auto m=row.toMap();
+        if (idOf(m)==owner) continue;
+        for (const auto &item:m.value("files").toList()) {
+            const auto ref=item.toMap();
+            const auto other=ref.value("path").toString();
+            if (other.compare(rel,Qt::CaseInsensitive)) continue;
+            if (other!=rel || m.value("managedExternally").toBool() || !DraftFiles::hexHash(hash,64) ||
+                ref.value("sha256").toString().compare(hash,Qt::CaseInsensitive) ||
+                ref.value("size").toLongLong()!=file.value("size").toLongLong()) return "conflict";
+            if (ModelRemoval::restricted(idOf(m))) return "busy";
+        }
+    }
+    return {};
+}
+
 inline Map report(const Map &m,QString engine,bool verify=false,Map opts={}) {
     if (m.isEmpty() || m.value("managedExternally").toBool()) return {};
     if (engine.isEmpty()) engine=settings().value("defaultEngine").toString();
@@ -78,10 +104,14 @@ inline Map report(const Map &m,QString engine,bool verify=false,Map opts={}) {
     List rows;
     int issues=0,blocked=0,weights=0,visions=0;
     QStringList repair;
-    qint64 bytes=0;
+    const auto catalog=read("config/models.json").value("models").toList();
+    QSet<QString> revisions;
+    qint64 bytes=0,requiredBytes=0;
     auto add=[&](Map f,bool required) {
         const auto st=f.value("state").toString();
         f["required"]=required;
+        if (required && f.value("size").toLongLong()>0)
+            requiredBytes+=qMin(f.value("size").toLongLong(),std::numeric_limits<qint64>::max()-requiredBytes);
         if (!ok(st)) {
             ++issues;
             if (required) ++blocked;
@@ -101,14 +131,22 @@ inline Map report(const Map &m,QString engine,bool verify=false,Map opts={}) {
         else continue;
         auto rel=f.value("path").toString();
         auto rev=f.value("revision",m.value("revision")).toString();
+        if (role=="weight" && !rev.isEmpty()) revisions.insert(rev);
         const auto state=f.value("state").toString();
         if ((state=="missing" || state=="size" || state=="hash") &&
             DraftFiles::hexHash(rev,40) && DraftFiles::hexHash(f.value("sha256").toString(),64) &&
             f.value("size").toLongLong()>0 && safeRepo(m.value("repo").toString()) &&
             rel.startsWith(m.value("repo").toString()+"/")) {
-            repair << rel;
-            bytes+=f.value("size").toLongLong();
-            f["repairable"]=true;
+            auto reason=writeBlock(catalog,f,idOf(m));
+            if (reason.isEmpty() && (ModelRemoval::restricted(idOf(m)) || ModelRemoval::filesInUse(m))) reason="busy";
+            if (!reason.isEmpty()) {
+                f["integrity"]=state;
+                f["state"]=reason;
+            } else {
+                repair << rel;
+                bytes+=f.value("size").toLongLong();
+                f["repairable"]=true;
+            }
         }
         if (role=="vision" && ok(state) && !rejected.isEmpty() &&
             QFileInfo(path("models/"+rel)).absoluteFilePath()==target.vision) {
@@ -118,6 +156,13 @@ inline Map report(const Map &m,QString engine,bool verify=false,Map opts={}) {
             f["projectorType"]=rejected;
         }
         add(f,role=="weight" || vision);
+    }
+    if (revisions.size()>1)
+        add({{"role","weight"},{"state","revision"}},true);
+    if (m.contains("sharedShard") && !blocked) {
+        QStringList paths;
+        if (!ShardView::validate(m,path("models"),paths,!verify))
+            add({{"role","weight"},{"state","split"},{"path",m.value("sharedShard")}},true);
     }
     if (!weights || weights!=m.value("parts",weights).toInt())
         add({{"role","weight"},{"state","manifest"}},true);
@@ -150,7 +195,7 @@ inline Map report(const Map &m,QString engine,bool verify=false,Map opts={}) {
     if (tool && tool->background)
         add({{"role","engine"},{"path",tool->display},{"state",LaunchProfile::installed(engine)?"installed":"engine"}},true);
     return {{"id",idOf(m)},{"engine",engine},{"rows",rows},{"issues",issues},{"blocked",blocked},
-            {"projectorType",projectorType},
+            {"projectorType",projectorType},{"requiredBytes",requiredBytes},
             {"canDisableVision",!projectorType.isEmpty() && !isXiaomiOcr(m) && !opts.value("ocr").toBool()},
             {"vision",vision && visions>0},{"draft",useDraft},{"repair",repair},{"bytes",bytes}};
 }
@@ -168,37 +213,74 @@ inline QString blocker(const Map &report,bool zh) {
     return errors.join("\n");
 }
 
-// A partial update pins the untouched files to their existing revisions.
+// Weight shards are a single revision. Include every *changed* shard in the
+// confirmation, and advance identical siblings by hash without downloading.
 inline Map selectFiles(const Map &local,Map plan,const QStringList &selection) {
-    if (selection.isEmpty()) return plan;
+    const auto changed=plan.value("names").toStringList();
     auto model=plan.value("model").toMap();
     auto files=model.value("files").toList();
-    auto old=local.value("files").toList();
-    if (files.size()!=old.size()) return {};
+    const auto old=local.value("files").toList();
+    if (files.size()!=old.size() || files.isEmpty()) return {};
+    QSet<QString> selected(selection.begin(),selection.end());
+    if (selected.size()!=selection.size()) return {};
+    for (const auto &name:selection) if (!changed.contains(name)) return {};
+    bool weights=selection.isEmpty();
+    for (const auto &v:files) {
+        const auto f=v.toMap();
+        if (f.value("role")=="weight" && selected.contains(f.value("path").toString().section('/',2)))
+            weights=true;
+    }
     QStringList names;
-    qint64 bytes=0;
+    qint64 bytes=0,total=0;
     for (int i=0;i<files.size();++i) {
         auto f=files[i].toMap();
-        QString name=f.value("path").toString().section('/',2);
-        if (selection.contains(name) && plan.value("names").toStringList().contains(name)) {
-            names<<name;
-            bytes+=f.value("size").toLongLong();
+        auto prior=old[i].toMap();
+        if (f.value("path")!=prior.value("path") || f.value("role")!=prior.value("role")) return {};
+        const auto name=f.value("path").toString().section('/',2);
+        const bool weight=f.value("role")=="weight";
+        if (selection.isEmpty() || selected.contains(name) || (weight && weights)) {
+            if (changed.contains(name)) {
+                names<<name;
+                bytes+=f.value("size").toLongLong();
+            } else if (prior.value("sha256")!=f.value("sha256") ||
+                       prior.value("size").toLongLong()!=f.value("size").toLongLong()) return {};
         } else {
-            auto prior=old[i].toMap();
             if (!prior.contains("revision")) prior["revision"]=local.value("revision");
             files[i]=prior;
         }
+        if (weight) total+=files[i].toMap().value("size").toLongLong();
     }
-    if (names.size()!=selection.size()) return {};
     model["files"]=files;
-    model["selectedUpdates"]=names;
-    qint64 total=0;
-    for (const auto &v:files) if(v.toMap().value("role")=="weight") total+=v.toMap().value("size").toLongLong();
+    // Even an all-files update may only fetch files listed in the plan.
+    // Repair and draft attachment have their own confirmation paths.
+    if (!names.isEmpty()) model["selectedUpdates"]=names;
     model["bytes"]=total;
     plan["names"]=names;
     plan["size"]=bytes;
     plan["model"]=model;
     return plan;
+}
+
+// The sender must already have displayed and confirmed the expanded set.
+inline bool confirmed(const Map &plan,const QStringList &selection) {
+    const auto names=plan.value("names").toStringList();
+    return !names.isEmpty() && (selection.isEmpty() ||
+        (names.size()==selection.size() && QSet<QString>(names.begin(),names.end())==QSet<QString>(selection.begin(),selection.end())));
+}
+
+inline QString updateBlock(const Map &plan,bool zh) {
+    const auto model=plan.value("model").toMap();
+    const auto names=plan.value("names").toStringList();
+    if (names.isEmpty()) return {};
+    const auto catalog=read("config/models.json").value("models").toList();
+    for (const auto &v:model.value("files").toList()) {
+        auto f=v.toMap();
+        auto rel=f.value("path").toString();
+        if (!names.contains(rel.section('/',2))) continue;
+        const auto why=writeBlock(catalog,f,idOf(model));
+        if (!why.isEmpty()) return label(why,zh)+" · "+rel;
+    }
+    return {};
 }
 
 inline Map modelById(const QString &id) {
@@ -329,10 +411,7 @@ inline bool restoreLocal(const Map &model,const QString &relative,const QString 
     Guard guard;
     if (!guard.locked || !under(root,relative) || ModelRemoval::restricted(idOf(model)) ||
         ModelRemoval::filesInUse(model) || modelById(idOf(model))!=model) return false;
-    for (auto v:read("config/models.json").value("models").toList())
-        for (auto e:v.toMap().value("files").toList())
-            if (!e.toMap().value("path").toString().compare(relative,Qt::CaseInsensitive) &&
-                e.toMap().value("sha256")!=file.value("sha256")) return false;
+    if (!writeBlock(read("config/models.json").value("models").toList(),file,idOf(model)).isEmpty()) return false;
     return out.commit();
 }
 }

@@ -7,6 +7,7 @@
 class Pictures final : public QObject {
     Q_OBJECT
     friend class ImageQueue;
+    friend class ImageStorageTest;
     Q_PROPERTY(bool shared READ shared CONSTANT)
     Q_PROPERTY(bool submitting READ submitting NOTIFY changed)
     Q_PROPERTY(QObject *feed READ feed CONSTANT)
@@ -82,7 +83,8 @@ class Pictures final : public QObject {
     Q_INVOKABLE QVariantMap describe(QString file) const;
     Q_INVOKABLE void install(QString engine, QString route = QString());
     Q_INVOKABLE void manage(QString engine, bool remove);
-    Q_INVOKABLE bool saveProfile(QVariantMap model);
+    Q_INVOKABLE QString profileVersion(QString id) const;
+    Q_INVOKABLE bool saveProfile(QVariantMap model, QString expected = {});
     Q_INVOKABLE void configure(QVariantMap options);
     Q_INVOKABLE QString local(QUrl url) const;
     Q_INVOKABLE QString estimate(double bytes) const;
@@ -145,8 +147,12 @@ class Pictures final : public QObject {
     int dependencyRevision = 0;
     List dependencyFiles, checkedParts;
     QString dependencyWeight;
-    bool storeProfile(Map model, bool select);
-    void configureDownloaded(const List &entries, const QString &primary, const List &parts);
+    bool saveConfiguration(const Map &changes,const List &edits,bool automatic=false,QString expected={});
+    void scanFiles();
+    QString publishDownload(List staged,const QString &primary,const List &parts,bool complete);
+    bool readConfiguration(Map &options,List &models) const;
+    void refreshConfiguration();
+    bool configureDownloaded(const List &entries, const QString &primary, const List &parts);
     QSet<QString> invalidComponents;
     void resolveDependencies(int revision, List parts, bool editor);
     static List versionFiles(const QJsonObject &obj);
@@ -179,7 +185,11 @@ class Pictures final : public QObject {
     void respond(QTcpSocket *socket, int code, const Map &body);
     void receive(QTcpSocket *socket, QByteArray request);
 
-    void fetch(List entries, QString name, std::function<QString(List)> publish, bool tool = false, QString route = QString());
+    void fetch(List entries, QString name, std::function<QString(List)> publish, bool tool = false,
+               QString route = QString(),Map recovery = {},bool paused = false);
+    void queueImages(const List &batch,const QString &route,const QString &primary,const List &parts,
+                     bool complete,QString savedId={});
+    bool restoreImages(const Map &record);
     void unpack(QString engine, QString file, QString version);
     void commitInstall(QString engine, QString folder, QString version);
     void installError(QString error);

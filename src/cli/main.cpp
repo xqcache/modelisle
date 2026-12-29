@@ -223,7 +223,9 @@ int main(int argc,char **argv) {
         return Cli::execute(app.arguments().mid(1));
     } catch (const Cli::Failure &e) {
         auto message = e.message;
-        Data::Map failure{{"error",message},{"code",e.code}};
+        auto failure = e.details;
+        failure["error"] = message;
+        failure["code"] = e.code;
         if (e.code == 2) {
             const auto help = Cli::usageHelp(app.arguments().mid(1));
             if (!help.isEmpty()) {

@@ -14,6 +14,7 @@ using namespace Data;
 struct Failure {
     int code;
     QString message;
+    Map details = {};
 };
 inline bool terminal(FILE *stream = stdin) {
 #ifdef Q_OS_WIN
@@ -63,7 +64,7 @@ inline QString name(const Map &m) {
 }
 inline Map summary(const Map &m) {
     Map out;
-    for (auto key : {"id","family","repo","alias","quant","revision","bytes","parts","editionLabel","editionFlags"})
+    for (auto key : {"id","family","repo","alias","quant","revision","bytes","parts","editionLabel","editionFlags","sharedShard"})
         if (m.contains(key)) out[key] = m.value(key);
     out["name"] = name(m);
     const auto repo = m.value("repo").toString();

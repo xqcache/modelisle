@@ -6,6 +6,7 @@
 #include "engine/Studio.h"
 #include "engine/UiLanguage.h"
 #include "engine/Tools.h"
+#include "engine/Registry.h"
 #include "models/Match.h"
 #include "models/DraftSources.h"
 #include "models/ModelHealth.h"
@@ -79,7 +80,31 @@ class StudioUi : public QObject {
         QVERIFY(write("config/settings.json", {{"models", path("models")}, {"reduceMotion", true}}));
     }
 
+    void init() {
+        // Shutdown acknowledges before the daemon releases its socket. Give
+        // each daemon a distinct endpoint and keep live energy samples out
+        // of the tariff fixture.
+        const QByteArray test=QTest::currentTestFunction();
+        QString root=fixture.path();
+        if (test=="rejectedVisionLaunch") root+="/v";
+        if (test=="desktopLaunchAndReconnect") root+="/d";
+        if (test=="energyPage") root+="/e";
+        QVERIFY(qputenv("MODELISLE_HOME",root.toUtf8()));
+        QVERIFY(qputenv("LLM_STUDIO_HOME",root.toUtf8()));
+        if (root!=fixture.path()) {
+            for (QString d : {"config", "run", "models"})
+                QVERIFY(QDir().mkpath(path(d)));
+            QVERIFY(write("config/settings.json", {{"models", path("models")}, {"reduceMotion", true}}));
+        }
+        // Tab and editor choices belong to a single case. In particular, the
+        // OCR workbench must not hide the chat tested by the next window.
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,
+                           fixture.filePath(QString("prefs-")+QTest::currentTestFunction()));
+    }
     void stoppedOcrToolMismatch() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("This scenario needs the macOS Splash adapter");
+#endif
         const auto original = settings();
         auto restore = qScopeGuard([&] { write("config/settings.json", original); });
         auto demo = original;
@@ -103,6 +128,9 @@ class StudioUi : public QObject {
     }
 
     void switchModelAndTool() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("This scenario needs the macOS Splash adapter");
+#endif
         const auto original = settings();
         const auto server = path("engines/llama.cpp/llama-server");
         auto restore = qScopeGuard([&] {
@@ -324,6 +352,10 @@ exit 2
         TestWindow view;
         QVERIFY(view.window());
         auto &manager = view.tools;
+#ifdef Q_OS_LINUX
+        if (Registry::tools.size()<2) QSKIP("This scenario needs two available inference tools");
+#endif
+        QVERIFY(manager.workers.size()>=2);
         const QString base = QString("http://127.0.0.1:%1/").arg(server.serverPort());
         for (int i = 0; i < 2; ++i) {
             auto *t = manager.workers.at(i);
@@ -567,6 +599,9 @@ exit 2
     }
 
     void draftComponents() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("This scenario needs the macOS Splash adapter");
+#endif
         const auto original = settings();
         auto restore = qScopeGuard([&] {
             write("config/settings.json", original);
@@ -755,6 +790,9 @@ exit 2
     }
 
     void applyRecommendedContext() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("This scenario needs the macOS Splash adapter");
+#endif
         const auto original = settings();
         auto restore = qScopeGuard([&] {
             write("config/settings.json",original);
@@ -789,6 +827,49 @@ exit 2
         QVERIFY(!QFileInfo::exists(path("config/profiles/llama/sample.json")));
     }
 
+    void sharedShardSelection() {
+        TestWindow view;
+        auto *w=view.window();
+        QVERIFY(w && QTest::qWaitForWindowExposed(w));
+        w->resize(1180,780);
+        w->setProperty("page",4);
+        QTRY_VERIFY(w->findChild<QObject *>("modelVariants"));
+        const QString repo="example/Alternate-6B";
+        List files;
+        for (const QString &name:QStringList{"Demo-6B-Mix-Q4_K-00001-of-00002.gguf",
+                "ngram/Demo-6B-ngram-Q8_0.gguf","ngram/Demo-6B-ngram-BF16.gguf"}) {
+            const QByteArray data=name.toUtf8();
+            files<<Map{{"rfilename",name},{"size",data.size()},{"lfs",Map{{"sha256",digest(name)}}}};
+            const auto rel=path("models/"+repo+"/"+name);
+            QVERIFY(QDir().mkpath(QFileInfo(rel).absolutePath()));
+            QFile f(rel);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            QCOMPARE(f.write(data),data.size());
+        }
+        auto &lib=view.library;
+        lib.options=parse({{"id",repo},{"sha",QString(40,'b')},{"siblings",files}});
+        QCOMPARE(lib.options.size(),2);
+        lib.items=lib.options;
+        lib.refreshVariants();
+        for (const auto &v:lib.options) QVERIFY(v.toMap().value("installed").toBool());
+        lib.items.removeLast();
+        lib.refreshVariants();
+        QVERIFY(!lib.options.last().toMap().contains("installed"));
+        lib.showVariants();
+        QTRY_VERIFY(findVisual(w->contentItem(),"quantizationRow1"));
+        auto *chosen=findVisual(w->contentItem(),"selectedWeightFile");
+        QVERIFY(chosen);
+        for (int i=0;i<2;++i) {
+            auto *row=findVisual(w->contentItem(),"quantizationRow"+QString::number(i));
+            QVERIFY(row && QMetaObject::invokeMethod(row,"clicked"));
+            const auto table=lib.options[i].toMap().value("files").toList().last().toMap().value("path").toString();
+            QTRY_VERIFY(chosen->property("text").toString().contains(table.section('/',2)));
+            const auto badge=findVisual(w->contentItem(),"downloadBadge"+QString::number(i));
+            QVERIFY(badge);
+            QCOMPARE(badge->isVisible(),i==0);
+        }
+        QVERIFY(!lib.transfer.busy());
+    }
     void quantizationTable() {
         TestWindow view;
         auto *w=view.window();
@@ -977,6 +1058,10 @@ exit 2
         auto selected = [&] { return picker->property("chosen").value<QJSValue>().toVariant().toList(); };
         pic.setProperty("candidates", List{other, main});
         emit pic.inspected(repo);
+        // Exercise dependency resolution even on a host that cannot fit Q8.
+        // A smaller recommendation or no recommendation is valid there.
+        if (view.studio.matchVersions(true,{other,main}).value("files").toList().value(0).toMap().value("file")!=main.value("file"))
+            QVERIFY(QMetaObject::invokeMethod(picker,"pick",Q_ARG(QVariant,QVariant(2))));
         QTRY_COMPARE(selected().size(),3);
         QVERIFY(!prompt->property("visible").toBool());
         QCOMPARE(picker->property("bundledBytes").toDouble(),5703294488.);
@@ -1054,7 +1139,8 @@ exit 2
         QVERIFY(corrupt.open(QIODevice::WriteOnly));
         QCOMPARE(corrupt.write("broken"),6);
         corrupt.close();
-        click("matchImageVersion");
+        if (view.studio.matchVersions(true,{main}).value("ok").toBool()) click("matchImageVersion");
+        else QVERIFY(QMetaObject::invokeMethod(picker,"pick",Q_ARG(QVariant,QVariant(1))));
         QTRY_VERIFY(prompt->property("visible").toBool());
         QVERIFY(picker->property("unresolved").toBool());
         QVERIFY(!pic.suggest(main["rel"].toString(),"sd").contains("encoder"));
@@ -1299,11 +1385,12 @@ exit 2
         const auto today = QDate::currentDate().toString(Qt::ISODate);
         hours[today + "T08"] = List{2430000, 105000, 2200000, 8};
         hours[today + "T16"] = List{1300000, 48000, 1000000, 5};
-        QVERIFY(write("run/usage/splash.json", {{"hours", hours}}));
+        QVERIFY(write("run/usage/"+Registry::defaultTool().id+".json", {{"hours", hours}}));
         TestWindow view;
         auto *window = view.window();
         QVERIFY(window);
         QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->resize(1440,900);
         QTest::qWait(180);
         auto dialog = window->findChild<QObject *>("usageDialog");
         QVERIFY(dialog);
@@ -1329,7 +1416,7 @@ exit 2
             QVERIFY(button && button->isVisible());
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                               button->mapToScene(button->boundingRect().center()).toPoint());
-            QTRY_VERIFY(dialog->property("visible").toBool());
+            QTRY_VERIFY2(dialog->property("visible").toBool(),qPrintable(button->objectName()));
             QCOMPARE(dialog->property("period").toInt(), i);
             QCOMPARE(dialog->property("report").toMap()["total"].toLongLong(), 3883000);
             QTest::qWait(190);
@@ -1511,7 +1598,7 @@ exit 2
 
     void energyPage() {
         QVERIFY(QDir().mkpath(path("run/energy")));
-        const QString id = "splash-333-123-4";
+        const QString id = Registry::defaultTool().id+"-333-123-4";
         Map days;
         for (int i = 0; i < 7; ++i)
             days[QDate::currentDate().addDays(-i).toString(Qt::ISODate)] =
@@ -1521,7 +1608,7 @@ exit 2
         QVERIFY(write("run/energy/" + id + ".json",
                       {{"version", 1},
                        {"id", id},
-                       {"engine", "splash"},
+                       {"engine", Registry::defaultTool().id},
                        {"model", "a"},
                        {"label", "Qwen4-35B-A3B · UD-Q4_K_M · SC117"},
                        {"days", days},
@@ -1615,11 +1702,15 @@ exit 2
         TestWindow view;
         auto *w=view.window();
         QVERIFY(w && QTest::qWaitForWindowExposed(w));
+        // Offscreen Qt can expose a size below the application's minimum.
+        w->resize(1440,900);
         auto item=[&](QString name){ return findVisual(w->contentItem(),name); };
         auto press=[&](QString name){
             auto *b=item(name);
             QVERIFY2(b && b->isEnabled() && b->isVisible(),qPrintable(name));
-            QTest::mouseClick(w,Qt::LeftButton,Qt::NoModifier,b->mapToScene(b->boundingRect().center()).toPoint());
+            const auto point=b->mapToScene(b->boundingRect().center()).toPoint();
+            QVERIFY2(QRect(QPoint(),w->size()).contains(point),qPrintable(name));
+            QTest::mouseClick(w,Qt::LeftButton,Qt::NoModifier,point);
         };
         auto shot=[&](QString name) {
             auto dir=qEnvironmentVariable("LLM_STUDIO_DIALOG_SHOTS");
@@ -1704,6 +1795,9 @@ exit 2
     }
 
     void cachePanel() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("The disk cache belongs to the macOS Splash adapter");
+#endif
         auto original = settings();
         auto local = original;
         local["active"] = "sample";
@@ -1799,6 +1893,9 @@ exit 2
     }
 
     void splashQuickCache() {
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) QSKIP("This scenario needs the macOS Splash adapter");
+#endif
         TestWindow view;
         auto *root = view.window();
         QVERIFY(root);
@@ -3073,6 +3170,9 @@ HTTPServer(("127.0.0.1",int(sys.argv[sys.argv.index("--listen-port")+1])),Handle
         QTRY_COMPARE(root->property("draft").toMap().value("engine").toString(),QString("llama"));
         QVERIFY(!findVisual(root->contentItem(),"profile_sparseKvMemory"));
         root->setProperty("page",0);
+#ifdef Q_OS_LINUX
+        if (!Registry::find("splash")) return;
+#endif
         view.studio.chooseTool("splash");
         root->setProperty("page",1);
         QTRY_COMPARE(root->property("editorId").toString(),QString("splash"));

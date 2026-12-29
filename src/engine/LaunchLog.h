@@ -3,8 +3,8 @@
 
 namespace LaunchLog {
 using namespace Data;
-inline QString instanceId(const QString &engine,const QString &weight,const QString &vision,int context) {
-    return digest(engine+"\n"+weight+"\n"+vision+"\n"+QString::number(context)).left(16);
+inline QString instanceId(const QString &engine,const QString &weight,const QString &vision,int context,const QString &shared={}) {
+    return digest(engine+"\n"+weight+"\n"+vision+"\n"+QString::number(context)+(shared.isEmpty()?QString():"\n"+shared)).left(16);
 }
 inline QString file(const QString &id) {
     const auto rel="run/logs/"+id+".log";
@@ -13,9 +13,9 @@ inline QString file(const QString &id) {
 
 // Also resolves logs created before the daemon began recording launch metadata.
 struct Target {
-    QString weight, vision;
+    QString weight, vision, shared;
     QString log(const QString &engine,int ctx) const {
-        return weight.isEmpty()?QString():file(instanceId(engine,weight,vision,ctx));
+        return weight.isEmpty()?QString():file(instanceId(engine,weight,vision,ctx,shared));
     }
 };
 inline Target target(const Map &model,bool vision) {
@@ -23,7 +23,10 @@ inline Target target(const Map &model,bool vision) {
     for (const auto &v:model.value("files").toList()) {
         const auto f=v.toMap();
         const auto name=QFileInfo(path("models/"+f.value("path").toString())).absoluteFilePath();
-        if (f.value("role")=="weight" && (result.weight.isEmpty() || name<result.weight)) result.weight=name;
+        if (f.value("role")=="weight") {
+            if (model.contains("sharedShard") && !result.weight.isEmpty()) result.shared=name;
+            else if (result.weight.isEmpty() || name<result.weight) result.weight=name;
+        }
         if (vision && f.value("role")=="vision") result.vision=name;
     }
     return result;

@@ -76,6 +76,7 @@ ApplicationWindow {
     }
     function stateName(s) {
         return ({missing:qsTr("文件缺失"), unreadable:qsTr("无法读取"), invalid:qsTr("路径无效"),
+            conflict:qsTr("共享文件版本冲突"), busy:qsTr("文件正在使用"), revision:qsTr("权重分片版本不一致"),
             manifest:qsTr("清单不全"), size:qsTr("大小不符"), hash:qsTr("校验失败"),
             incompatible:qsTr("版本不兼容"), unsupported:qsTr("投影不兼容"), engine:qsTr("未安装"), installed:qsTr("已安装"), present:qsTr("未校验"), verified:qsTr("校验通过")})[s] || s
     }
@@ -83,6 +84,7 @@ ApplicationWindow {
         return ({weight:qsTr("主模型权重"),vision:qsTr("视觉投影"),draft:qsTr("DFlash2 草稿模型"),engine:qsTr("推理工具")})[s] || s
     }
     function fileReason(f) {
+        if (f.state === "busy" || f.state === "conflict") return stateName(f.integrity) + " · " + stateName(f.state)
         if (f.state === "unsupported") return qsTr("当前工具不支持 %1").arg(f.projectorType) + " · " + stateName(f.integrity)
         if (f.state === "hash") return (f.actual ? pretty(f.actual) + " · " : "") + qsTr("SHA-256 与安装清单不符")
         if (f.state === "size") return qsTr("实际 %1 · 预期 %2").arg(pretty(f.actual)).arg(pretty(f.size))

@@ -3,6 +3,7 @@
 #include <memory>
 
 class ImageQueue : public QObject {
+    friend class ImageStorageTest;
     using Map=Data::Map;
     std::unique_ptr<Pictures> pictures;
     QString problem, latest, failed;
@@ -15,6 +16,9 @@ class ImageQueue : public QObject {
     bool waiting=false;
     Map catalog(const Map &req);
     void create();
+    bool acquireWriter();
+    void releaseWriter();
+    void persistTransfers();
     void complete(Map job, const QString &error);
     Map snapshot() const;
   public:

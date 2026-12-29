@@ -190,6 +190,37 @@ def config(name):
     return json.loads((CONFIG / (name + ".json")).read_text())
 
 
+def launch_weight(models, model, worker, weights, projection):
+    # Validate identity against the registry, but keep the worker's link path:
+    # the loader derives the second shard from the *name* of the first.
+    if worker is not None and "projector" in worker:
+        projector = worker["projector"]
+        if bool(projector) != bool(projection) or (projector and Path(projector).resolve() != projection):
+            raise Error("Vision projector changed since launch was requested")
+    supplied = (worker or {}).get("firstWeight")
+    if "sharedShard" not in model:
+        if not supplied:
+            return min(weights)
+        first = Path(supplied)
+        if not first.is_absolute() or first.resolve() != min(weights):
+            raise Error("Weight file changed since launch was requested")
+        return first
+    if not supplied or len(weights) != 2:
+        raise Error("Shared GGUF shards require a paired ModelIsle background launch")
+    first = Path(supplied)
+    folder = first.parent
+    suffix = "-00001-of-00002.gguf"
+    if (not first.is_absolute() or folder.is_symlink() or folder.parent.resolve() != models
+            or not re.fullmatch(r"\.shards-[A-Za-z0-9_-]+", folder.name)
+            or first.name != weights[0].name or not first.name.lower().endswith(suffix)):
+        raise Error("Invalid shared GGUF launch directory or first shard")
+    second = first.with_name(first.name[:-len(suffix)] + "-00002" + first.name[-len(suffix)+6:])
+    if not all(link.is_file() and link.samefile(source)
+               for link, source in zip((first, second), weights)):
+        raise Error("Shared GGUF launch files do not match the selected weight and table")
+    return first
+
+
 def command(worker=None):
     settings = config("settings") if worker is None else worker["settings"]
     active = settings["active"]
@@ -223,7 +254,8 @@ def command(worker=None):
             projection = path
     if not weights:
         raise Error("No model weights")
-    args = [PYTHON, "-s", "-u", LAUNCHER, "serve", "--model", NAME, "--model-dir", str(weights[0]),
+    first = launch_weight(models, model, worker, weights, projection)
+    args = [PYTHON, "-s", "-u", LAUNCHER, "serve", "--model", NAME, "--model-dir", str(first),
             "--host", HOST, "--port", str(PORT), "--max-context", options["maxContext"],
             "--max-memory", options["maxMemory"], "--kv-format", options["kvFormat"],
             "--max-concurrent-requests", str(options["maxConcurrentRequests"]),

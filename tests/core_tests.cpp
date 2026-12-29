@@ -1,6 +1,7 @@
 #include <QtTest>
 #include <QtSql>
 #include "core/Data.h"
+#include "engine/ShardView.h"
 #include "engine/LlamaRelease.h"
 #include "core/Workspace.h"
 #include "monitor/Usage.h"
@@ -434,6 +435,159 @@ class Checks : public QObject {
         QVERIFY(QFile::link(d.path(), d.filePath("link")));
 #endif
         QVERIFY(!under(d.path(), "link/anything.gguf"));
+    }
+    void projectorOwnership() {
+        auto variants=[](QStringList names) {
+            List files;
+            for (const QString &name:names)
+                files<<Map{{"rfilename",name},{"size",4},{"lfs",Map{{"sha256",digest(name)}}}};
+            return parse({{"id","org/demo"},{"sha",QString(40,'a')},{"siblings",files}});
+        };
+        const auto scoped=variants({"A/model-Q4_0.gguf","B/model-Q4_0.gguf",
+                                    "A/mmproj-f16.gguf","B/mmproj-BF16.gguf"});
+        QCOMPARE(scoped.size(),2);
+        for (auto v:scoped) {
+            auto m=v.toMap();
+            auto parts=m["files"].toList();
+            QCOMPARE(parts.size(),2);
+            QCOMPARE(m["projectors"].toList().size(),1);
+            QCOMPARE(parts.first().toMap()["path"].toString().section('/',2,2),
+                     parts.last().toMap()["path"].toString().section('/',2,2));
+        }
+        const auto named=variants({"Alpha-Q4_0.gguf","Beta-Q4_0.gguf","mmproj-Beta-BF16.gguf"});
+        QCOMPARE(named.first().toMap()["image"].toBool(),false);
+        QVERIFY(named.last().toMap()["image"].toBool());
+        const auto ambiguous=variants({"A-Q4_0.gguf","B-Q4_0.gguf","mmproj-BF16.gguf"});
+        for (auto v:ambiguous) {
+            QVERIFY(v.toMap().value("confirmProjector").toBool());
+            QVERIFY(!v.toMap().value("image").toBool());
+            QCOMPARE(v.toMap().value("files").toList().size(),1);
+        }
+        const auto versions=variants({"v1/A-Q4_0.gguf","v2/A-Q4_0.gguf","mmproj-A-BF16.gguf"});
+        QCOMPARE(versions.size(),2);
+        for (auto v:versions) QVERIFY(v.toMap().value("confirmProjector").toBool());
+        const auto shared=variants({"A-Q4_0.gguf","B-Q4_0.gguf","shared/mmproj-BF16.gguf"});
+        for (auto v:shared) QVERIFY(v.toMap().value("image").toBool());
+    }
+    void sharedShards() {
+        auto file=[](QString name,int size=4) -> QVariant {
+            return Map{{"rfilename",name},{"size",size},{"lfs",Map{{"sha256",QString(64,'d')}}}};
+        };
+        QString repo="other/Generic-GGUF";
+        auto parseFiles=[&](List files) {return parse({{"id",repo},{"sha",QString(40,'a')},{"siblings",files}});};
+        auto a=file("demo-8B-v1-Q3_K-00001-of-00002.gguf");
+        auto b=file("demo-8B-v1-Q5_K-00001-of-00002.gguf");
+        auto table=file("ngram/demo-8B-ngram-Q8_0.gguf",6);
+        auto alt=file("ngram/demo-8B-ngram-BF16.gguf",9);
+        auto all=parseFiles({a,b,table,alt,file("mmproj-BF16.gguf")});
+        QCOMPARE(all.size(),4);
+        QSet<QString> ids;
+        for (auto row:all) {
+            auto m=row.toMap();
+            ids.insert(idOf(m));
+            QCOMPARE(m["parts"].toInt(),2);
+            QCOMPARE(m["files"].toList().size(),3);
+            QCOMPARE(m["editionLabel"].toString(),m["sharedShard"].toString());
+            QVERIFY(m["editionLabel"].toString().contains("N-gram"));
+        }
+        QCOMPARE(ids.size(),4);
+        auto model=all.first().toMap();
+        QCOMPARE(model.value("bytes").toInt(),10);
+        QCOMPARE(model.value("sharedShard").toString(),"N-gram Q8_0");
+        QCOMPARE(idOf(parseFiles({table,a}).first().toMap()),idOf(model));
+        QVERIFY(parseFiles({a,file("ngram/demo-18B-ngram-Q8_0.gguf")}).isEmpty());
+        QVERIFY(parseFiles({a,file("ngram/demo-ngram-Q8_0.gguf")}).isEmpty());
+        QVERIFY(parseFiles({a,file("ngram/demo-8B-ngram-Q8_0.gguf",0)}).isEmpty());
+        QVERIFY(parseFiles({a,table,table}).isEmpty());
+        auto sibling=file("demo-8B-v2-Q3_K-00001-of-00002.gguf");
+        QVERIFY(parseFiles({a,sibling,table}).isEmpty());
+        QCOMPARE(parseFiles({a,sibling,file("ngram/demo-8B-v1-ngram-Q8_0.gguf")}).size(),1);
+        QVERIFY(parseFiles({file("demo-8B-v1.1-Q3_K-00001-of-00002.gguf"),
+                            file("ngram/demo-8B-v1-ngram-Q8_0.gguf")}).isEmpty());
+        const auto v1=file("v1/demo-8B-Q4_0-00001-of-00002.gguf");
+        const auto v2=file("v2/demo-8B-Q4_0-00001-of-00002.gguf");
+        QVERIFY(parseFiles({v1,v2,table}).isEmpty());
+        QVERIFY(parseFiles({v2,file("v1/ngram/demo-8B-ngram-Q8_0.gguf")}).isEmpty());
+        const auto scoped=parseFiles({v1,v2,file("v1/ngram/demo-8B-ngram-Q8_0.gguf"),
+                                          file("v2/ngram/demo-8B-ngram-Q8_0.gguf")});
+        QCOMPARE(scoped.size(),2);
+        for (const auto &v:scoped) {
+            const auto rows=v.toMap()["files"].toList();
+            QCOMPARE(rows.first().toMap()["path"].toString().section('/',2,2),
+                     rows.last().toMap()["path"].toString().section('/',2,2));
+        }
+        QVERIFY(parseFiles({table,alt}).isEmpty());
+        QVERIFY(parseFiles({a,table,file("demo-8B-v1-Q3_K-00002-of-00002.gguf",0)}).isEmpty());
+        auto normal=parseFiles({a,table,file("demo-8B-v1-Q3_K-00002-of-00002.gguf")});
+        QCOMPARE(normal.size(),1);
+        QVERIFY(!normal.first().toMap().contains("sharedShard"));
+        auto different=parseFiles({file("ABC.2-Q4_K_M-00001-of-00002.gguf"),file("ple/ABC.2-ple-F16.gguf")});
+        QCOMPARE(different.size(),1);
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QVERIFY(QDir(root.path()).mkpath(repo+"/ngram"));
+        auto header=[](quint16 n,QByteArray architecture="demo",quint16 count=2) {
+            QByteArray data("GGUF");
+            QDataStream out(&data,QIODevice::Append);
+            out.setByteOrder(QDataStream::LittleEndian);
+            out<<quint32(3)<<quint64(1)<<quint64(3);
+            auto text=[&](QByteArray v){out<<quint64(v.size());out.writeRawData(v.constData(),v.size());};
+            text("split.no"); out<<quint32(2)<<n;
+            text("split.count"); out<<quint32(2)<<count;
+            text("general.architecture");out<<quint32(8);text(architecture);
+            return data;
+        };
+        auto parts=model.value("files").toList();
+        auto save=[&](int n,const QByteArray &data) {
+            auto f=parts.at(n).toMap();
+            QFile out(root.filePath(f.value("path").toString()));
+            QVERIFY(out.open(QIODevice::WriteOnly));
+            QCOMPARE(out.write(data),data.size());
+            f["size"]=data.size();
+            parts[n]=f;
+            model["files"]=parts;
+        };
+        save(0,header(0));
+        for (const auto &bad:QList<QByteArray>{header(0),header(1,"other"),header(1,"demo",3),header(1).left(40),"bad"}) {
+            save(1,bad);
+            QStringList files;
+            QVERIFY(!ShardView::validate(model,root.path(),files));
+        }
+        save(1,header(1));
+        QStringList checked;
+        QVERIFY(ShardView::validate(model,root.path(),checked,true));
+        const auto tablePath=checked.last();
+        checked.clear();
+        QVERIFY(ShardView::validate(model,root.path(),checked,true));
+        save(1,header(0));
+        QFile changed(tablePath);
+        QVERIFY(changed.open(QIODevice::ReadWrite));
+        QVERIFY(changed.setFileTime(QDateTime::currentDateTimeUtc().addSecs(-60),QFileDevice::FileModificationTime));
+        changed.close();
+        checked.clear();
+        QVERIFY(!ShardView::validate(model,root.path(),checked,true));
+        save(1,header(1));
+        QString first,second;
+        {
+            QProcess worker;
+            QVERIFY(ShardView::prepare(model,root.path(),worker,first,second));
+            QVERIFY(first.endsWith("Q3_K-00001-of-00002.gguf"));
+            QVERIFY(second.endsWith("Q3_K-00002-of-00002.gguf"));
+            QCOMPARE(QFileInfo(first).size(),header(0).size());
+            QCOMPARE(QFileInfo(second).size(),header(1).size());
+            qint64 bytes=0;
+            QCOMPARE(ShardView::rawFiles(first,bytes).size(),2);
+            QCOMPARE(bytes,2*header(0).size());
+            QVERIFY(ShardView::rawFiles(second,bytes).isEmpty());
+            QVERIFY(QFile::remove(second));
+            QVERIFY(ShardView::rawFiles(first,bytes).isEmpty());
+            worker.start(root.filePath("nonexistent-test-executable"),QStringList{});
+            QVERIFY(!worker.waitForStarted(2000));
+            QVERIFY(!QFileInfo::exists(first));
+        }
+        QVERIFY(!QFileInfo::exists(first));
+        QVERIFY(!QFileInfo::exists(second));
+        QVERIFY(QFileInfo::exists(root.filePath(repo+"/ngram/demo-8B-ngram-Q8_0.gguf")));
     }
     void split() {
         auto file = [](QString name) -> QVariant {

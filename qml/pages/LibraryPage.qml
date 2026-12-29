@@ -13,7 +13,7 @@ ColumnLayout {
             win.focusModel = ""
         }
     }
-    property var filtered: library.models.filter(x => (x.repo + " " + x.quant + " " + x.family).toLowerCase().includes(keyword.text.trim().toLowerCase()))
+    property var filtered: library.models.filter(x => (x.repo + " " + x.quant + " " + (x.sharedShard || "") + " " + x.family).toLowerCase().includes(keyword.text.trim().toLowerCase()))
     property var item: filtered.find(x => x.id === selection) || filtered[0] || ({})
     property bool inUse: !win.off && item.id === studio.current.id
     property bool openActions: !transfer.tasks.length && !library.busy && win.canModify
@@ -114,7 +114,7 @@ ColumnLayout {
                                 }
                                 RowLayout {
                                     Pill {
-                                        text: entry.modelData.quant
+                                        text: [entry.modelData.quant, entry.modelData.sharedShard].filter(Boolean).join(" · ")
                                     }
                                     Pill {
                                         readonly property int issues: {
@@ -183,7 +183,7 @@ ColumnLayout {
                         enabled: libPage.openActions && !libPage.inUse
                         onClicked: {
                             let m = libPage.item;
-                            win.ask(qsTr("删除本地模型？"), m.repo + " · " + m.quant + qsTr("\n将移到废纸篓，共 ") + win.pretty(library.bytesToRemove(m.id)) + qsTr("。共享组件将保留。"), qsTr("确认删除"), function () {
+                            win.ask(qsTr("删除本地模型？"), [m.repo, m.quant, m.sharedShard].filter(Boolean).join(" · ") + qsTr("\n将移到废纸篓，共 ") + win.pretty(library.bytesToRemove(m.id)) + qsTr("。共享组件将保留。"), qsTr("确认删除"), function () {
                                 library.remove(m.id);
                             });
                         }

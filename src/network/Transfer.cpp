@@ -59,13 +59,14 @@ Map Transfer::status() const {
     Map result{{"name", job.value("repo")},
             {"quant", job.value("quant")},
             {"phase", phase},
-            {"error", problem},
+            {"operationId", operationId},
             {"done", size},
             {"total", total},
             {"speed", rate.value},
             {"index", index + 1},
             {"count", parts.size()},
             {"id", modelId()}};
+    if (!problem.isEmpty()) result["error"]=problem;
     const auto route=DownloadRoute::resolve(job.value("downloadProxyOverride"),property("tool").toBool());
     result["route"]=route=="system" || route=="direct" ? route : QString("custom");
     if (job.contains("draftBase")) {
@@ -89,6 +90,7 @@ void Transfer::fail(QString msg) {
     detach();
     phase = "失败";
     problem = msg;
+    emit settled(status());
     emit changed();
     emit message(msg);
 }
@@ -100,6 +102,9 @@ void Transfer::complete(bool ok, const QString &why) {
     const bool picture = job.value("picture").toBool();
     const bool draft = job.value("componentOnly").toBool();
     const bool linked = !job.value("bindTarget").toMap().isEmpty();
+    auto result = status();
+    result["phase"] = "completed";
+    emit settled(result);
     detach();
     job.clear();
     phase.clear();
@@ -127,6 +132,9 @@ void Transfer::resume() {
     if (phase != "失败" && phase != "已暂停")
         return;
     problem.clear();
+    // Paused image jobs can release the workspace lock. Reverify every
+    // completed file on resume, including retries after a failed publication.
+    if (job.value("picture").toBool()) {index=0;done=0;}
     next();
 }
 void Transfer::interruptForExit() {
@@ -139,6 +147,10 @@ void Transfer::cancel() {
     if (phase == "校验中" || phase == "安装中" || job.isEmpty())
         return;
     detach();
+    auto result = status();
+    result["phase"] = "canceled";
+    result.remove("error");
+    emit settled(result);
     for (auto v : parts)
         QFile::remove(v.toMap().value("tmp").toString());
     job.clear();
@@ -148,11 +160,17 @@ void Transfer::cancel() {
     emit changed();
     emit message("已取消下载");
 }
-void Transfer::begin(Map model, List files, bool paused) {
+void Transfer::renewOperation() {
+    operationId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    emit tasksChanged();
+}
+void Transfer::begin(Map model, List files, bool paused, QString restoredId) {
     if (busy()) {
         emit message("请先完成当前任务");
         return;
     }
+    const auto restored = QUuid::fromString(restoredId);
+    operationId = (paused && !restored.isNull() ? restored : QUuid::createUuid()).toString(QUuid::WithoutBraces);
     job = model;
     index = 0;
     total = done = 0;

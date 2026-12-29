@@ -37,7 +37,8 @@ def blank_pdf():
 
 with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp:
     root = Path(tmp)
-    env = dict(os.environ, MODELISLE_HOME=tmp, LLM_STUDIO_HOME=str(root / "unused"), HF_HUB_OFFLINE="1")
+    env = dict(os.environ, MODELISLE_HOME=tmp, LLM_STUDIO_HOME=str(root / "unused"), HF_HUB_OFFLINE="1",
+               MODELISLE_TEST_BIND_DELAY_MS="650")
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
         env.pop(key, None)
     call("doctor", "--fix")

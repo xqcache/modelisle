@@ -82,6 +82,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "--all" in cli(*cmd, "--help")["help"]
         assert "--dry-run" in cli("update", "--help")["help"]
         assert "--draft" in cli("update", "--help")["help"]
+        assert ("分片" if lang == "zh-CN" else "shard") in cli("update", "--help")["help"]
+        assert "--file" in cli("repair", "--help")["help"]
         for topic in ("check", "update", "alias set", "", "run", "serve", "engine", "engine check", "engine install", "rm", "pull",
                       "doctor", "daemon", "config", "gateway", "chat", "download"):
             for line in cli(*topic.split(), "--help")["help"].splitlines():

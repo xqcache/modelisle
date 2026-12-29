@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     config_path = "config/windows/models.json" if os.name == "nt" else "config/models.json"
     index = home / config_path
     files = [part(f"{repo}/a-Q8_0-{i:05}-of-00002.gguf", "weight") for i in (1, 2)]
-    files.append(part(repo + "/mmproj-test.gguf", "vision"))
+    files.append(dict(part(repo + "/mmproj-test.gguf", "vision"), revision="d"*40))
     draft = "_shared/DFlash2/pkg-test"
     components = [part(draft + "/" + f, "unused") for f in ("config.json", "model.safetensors")]
     config = components[0]
@@ -50,6 +50,13 @@ with tempfile.TemporaryDirectory() as tmp:
              draft=draft, alias="private", proxy="private-setting")
     b = dict(id="two", revision="c"*40, repo=repo, quant="Q8_0", parts=1,
              files=[part(repo + "/b-Q8_0.gguf", "weight")])
+    source = "assist/DFlash2-Q4_0.gguf"
+    draft_repo = "sample/Other"
+    folder = "_shared/DFlash2/pkg-" + hashlib.sha256(f"{draft_repo}/{'f'*40}/{source}".encode()).hexdigest()[:24]
+    sidecar = part(folder + "/draft.gguf", "draft-weight")
+    write(home / "models" / folder / "studio-draft.json",
+          dict(folder=folder, repo=draft_repo, revision="f"*40, engine="llama", sourceFile=source, files=[sidecar]))
+    a["draftBindings"] = {"llama": folder}
     write(index, dict(models=[a, b]))
     out = root / "离线 bundle"
     assert "studiofile export" in call("studiofile", "export", code=2)["help"]
@@ -68,13 +75,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "private" not in text and "original" not in text and "://" not in text
     spec = json.loads(text)
     assert spec["files"] == files and spec["revision"] == "a"*40
-    assert spec["draft"]["revision"] == "b"*40
+    assert spec["draft"]["revision"] == "b"*40 and spec["format"] == "modelisle/v2"
+    assert spec["draftBindings"]["llama"]["sourceFile"] == source
+    assert spec["draftBindings"]["llama"]["files"] == [sidecar]
     assert [p["role"] for p in spec["draft"]["files"]] == ["draft-config", "draft-weight"]
     assert spec["draft"]["files"][0]["sha256"] == hashlib.sha256(raw).hexdigest()
     assert call("studiofile", "verify", out)["action"] == "verified"
     call("studiofile", "export", "two", root / "plain")
     assert "draft" not in json.loads((root / "plain/Studiofile").read_text(encoding="utf8"))
-    for change in (dict(revision="main"), dict(files=files[1:]), dict(files=files+files[:1]),
+    assert json.loads((root / "plain/Studiofile").read_text())["format"] == "modelisle/v1"
+    for change in (dict(files=[dict(files[0], revision="main")] + files[1:]),
+                   dict(files=[dict(files[0], revision="e"*40)] + files[1:]),
+                   dict(draftBindings={"llama": dict(spec["draftBindings"]["llama"], sourceFile="../model.gguf")}),
+                   dict(revision="main"), dict(files=files[1:]), dict(files=files+files[:1]),
                    dict(files=[dict(files[0], path="../outside.gguf")] + files[1:]),
                    dict(files=[dict(files[0], role="vision")] + files[1:]), dict(quant="Q4_0"),
                    dict(format="v0"), dict(command="unsupported")):
@@ -111,7 +124,26 @@ with tempfile.TemporaryDirectory() as tmp:
     result = call("studiofile", "import", out, "--yes")
     installed = json.loads((home / config_path).read_text(encoding="utf8"))
     assert installed["keep"] and installed["models"][0]["draft"] == draft
+    assert installed["models"][0]["draftBindings"]["llama"] == folder
+    assert installed["models"][0]["files"][-1]["revision"] == "d"*40
+    assert (home / "models" / folder / "draft.gguf").is_file()
     assert call("inspect", result["id"])["revision"] == "a"*40
+    # Lose just the older vision file. A local repair must keep both engine
+    # bindings and the original revision, and reject an unrelated payload.
+    projection = files[-1]["path"]
+    destination = home / "models" / projection
+    original = out / "models" / projection
+    destination.unlink()
+    plan = call("repair", result["id"], "--offline", "--dry-run")
+    assert plan["paths"] == [projection] and plan["bytes"] == files[-1]["size"], plan
+    wrong = root / "wrong.gguf"
+    wrong.write_bytes(b"x" * files[-1]["size"])
+    local_repair = ["repair", result["id"], "--offline", "--yes", "--file", projection, "--from"]
+    call(*local_repair, wrong, code=3)
+    assert not destination.exists()
+    call(*local_repair, original)
+    assert destination.read_bytes() == original.read_bytes()
+    assert json.loads((home / config_path).read_text(encoding="utf8")) == installed
     call("studiofile", "verify", out, "--local")
     call("studiofile", "import", out, "--yes", code=3)
     call("studiofile", "export", result["id"], root / "again")

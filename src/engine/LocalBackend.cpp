@@ -1,4 +1,5 @@
 #include "LocalBackend.h"
+#include "ShardView.h"
 #include "energy/WindowsMeter.h"
 #include "core/Data.h"
 #include "Registry.h"
@@ -115,6 +116,10 @@ bool localCommand(const LocalBackend &backend, QProcess &process, QString &error
     if (backend.tool=="llama" && !DraftFiles::binding(backend.entry,"llama").isEmpty() &&
         DraftFiles::ggufPath(backend.entry).isEmpty()) {
         error = "DFlash2 GGUF 文件缺失或路径无效";
+        return false;
+    }
+    if (!ShardView::prepare(backend.entry,backend.modelDir,process,first,second)) {
+        error = "无法准备共享分片，请检查配套文件和磁盘链接支持";
         return false;
     }
     const auto args = backend.workerArguments(first, projector);

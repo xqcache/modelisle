@@ -2,6 +2,7 @@
 #include "Protocol.h"
 #include "engine/Registry.h"
 #include "models/Match.h"
+#include "network/DownloadRoute.h"
 
 using namespace Data;
 using Ipc::error;
@@ -11,16 +12,54 @@ using Ipc::error;
 Map ImageQueue::catalog(const Map &req) {
     auto &p=*pictures;
     const auto action=req.value("action").toString();
-    const auto route=req.value("proxy").toString();
+    const auto route=DownloadRoute::resolve(req.value("proxy"),action=="installTool" || action=="checkTools");
+    if (route.isEmpty()) return error(2,"Invalid route");
     const auto key=idOf(req);
     if (action=="transfer") {
         for (auto *t : p.transfers) {
             if (t->modelId()!=key) continue;
             const auto verb=req.value("verb").toString();
+            if (verb!="pause" && verb!="resume" && verb!="cancel") return error(2,"Unknown transfer action");
+            if (verb=="resume" && !t->resumable()) return error(3,"Transfer is already active");
+            if (t->resumable() && verb!="pause") {
+                if (!acquireWriter()) return error(3,"Workspace busy");
+                if (verb=="resume") {
+                    const auto recovery=t->property("recovery").toMap();
+                    const auto pending=read("config/image-downloads.json").value("pending").toList();
+                    bool valid=under(home(),"cache/downloads") && QDir(path("cache/downloads")).exists() &&
+                               (recovery.isEmpty() || pending.contains(recovery));
+                    for (const auto &v:recovery.value("parts").toList()) {
+                        const auto part=v.toMap();
+                        const auto rel=part.value("local").toString();
+                        if (part.contains("local") && (!under(home(),rel) ||
+                            !p.usableComponent(rel,part.value("role").toString()))) valid=false;
+                    }
+                    for (const auto &entry:t->property("parts").toList()) {
+                        const auto f=entry.toMap();
+                        if (t->property("tool").toBool()) {
+                            bool same=false;
+                            for (const auto &candidate:p.engines()) {
+                                const auto info=candidate.toMap();
+                                if (idOf(info)!=f.value("toolEngine")) continue;
+                                const auto current=info.value("installed").toBool()?info.value("version").toString():QString();
+                                same=f.contains("toolBase") && current==f.value("toolBase").toString();
+                            }
+                            valid=valid && same && p.jobs.isEmpty() && !p.loaded();
+                        }
+                        const auto rel=f.value("rel").toString();
+                        const auto temp=path("cache/downloads/"+digest("image:"+f.value("url").toString())+".part");
+                        const QFileInfo staged(temp);
+                        if ((!rel.isEmpty() && (!under(home(),rel) || QFileInfo::exists(path(rel)))) ||
+                            staged.isSymLink() || (staged.exists() && (!staged.isFile() || staged.size()>f.value("size").toLongLong())))
+                            valid=false;
+                    }
+                    if (!valid) { writer.reset(); return error(3,"Image files or plan changed. Review versions again."); }
+                }
+            }
             if (verb=="cancel") t->cancel();
             else if (verb=="pause") t->pause();
-            else if (verb=="resume") t->resume();
-            else return error(2,"Unknown transfer action");
+            else t->resume();
+            releaseWriter();
             return {{"id",key}};
         }
         return error(4,"Transfer not found");
@@ -59,25 +98,29 @@ Map ImageQueue::catalog(const Map &req) {
         auto match=Match::picture(device,p.candidates);
         const auto recommended=match.value("files").toList().value(0).toMap().value("rel");
         choices.clear();
-        List rows;
+        List rows,components;
         int best=-1;
-        auto add=[&](List files,QString label,bool selected){
+        auto add=[&](List files,QString label,bool selected,QString role="model"){
             qint64 total=0;
             for (auto v : files) total+=v.toMap().value("size").toLongLong();
             auto id=digest(files.first().toMap().value("rel").toString()+label).left(20);
             choices[id]=files;
             if (selected) best=rows.size();
-            rows<<Map{{"id",id},{"repo",repo},{"quant",label},{"bytes",total},{"parts",files.size()}};
+            auto &bucket=role=="model"?rows:components;
+            bucket<<Map{{"id",id},{"repo",repo},{"quant",label},{"bytes",total},{"parts",files.size()},{"role",role}};
         };
         if (match.value("directory").toBool()) add(p.candidates,match.value("label").toString(),true);
         static const QRegularExpression weights(R"(\.(gguf|safetensors|sft)$)",QRegularExpression::CaseInsensitiveOption);
         for (auto v : p.candidates) {
             const auto name=v.toMap().value("file").toString();
             if (!weights.match(name).hasMatch() || name.contains("-of-") || name.startsWith("transformer/")) continue;
-            add({v},name,v.toMap().value("rel")==recommended);
+            const auto rel=v.toMap().value("rel").toString();
+            const auto role=Pictures::componentRole(rel);
+            if (!role.isEmpty()) add({v},name,false,role);
+            else if (p.selectable(rel,"model")) add({v},name,rel==recommended);
         }
-        if (rows.isEmpty()) return error(4,"No supported complete weights");
-        return {{"items",rows},{"index",best},{"reason",match.value("reason")}};
+        if (rows.isEmpty() && components.isEmpty()) return error(4,"No supported complete weights");
+        return {{"items",rows},{"components",components},{"index",best},{"reason",match.value("reason")}};
     }
     if (action=="plan") {
         if (!choices.contains(key)) return error(3,"Reload image versions");
@@ -86,7 +129,7 @@ Map ImageQueue::catalog(const Map &req) {
         planError.clear();
         p.cancelDependencies();
         waiting=false;
-        if (plan.size()==1) {
+        if (plan.size()==1 && p.selectable(plan.first().toMap().value("rel").toString(),"model")) {
             p.scan();
             waiting=p.prepareDependencies(plan.first().toMap())!=0;
         }
@@ -101,16 +144,15 @@ Map ImageQueue::catalog(const Map &req) {
         for (auto v : plan) {
             auto entry=v.toMap();
             total+=entry.value("size").toLongLong();
-            files<<Map{{"path",entry.value("file")},{"size",entry.value("size")},{"role",entry.value("repo")}};
+            auto role=Pictures::componentRole(entry.value("rel").toString());
+            if (role.isEmpty()) role=p.selectable(entry.value("rel").toString(),"model")?"model":"asset";
+            files<<Map{{"path",entry.value("file")},{"size",entry.value("size")},{"role",role},{"repo",entry.value("repo")}};
         }
         return {{"id",key},{"files",files},{"bytes",total}};
     }
-    if (route!="direct" && route!="system") return error(2,"Invalid route");
     if (action!="installTool" && action!="rollbackTool" && action!="pull") return error(2,"Unknown catalog action");
     if (writer || !p.installation.isEmpty()) return error(3,"Image transfer in progress");
-    writer=std::make_unique<QLockFile>(path("run/studio.lock"));
-    writer->setStaleLockTime(0);
-    if (!writer->tryLock()) {writer.reset(); return error(3,"Workspace busy");}
+    if (!acquireWriter()) return error(3,"Workspace busy");
     if (action=="pull") {
         if (waiting || !planError.isEmpty() || key.isEmpty() || key!=planId || plan.isEmpty()) {
             writer.reset();
@@ -134,7 +176,7 @@ Map ImageQueue::catalog(const Map &req) {
         if (rollback) p.manage(key,false);
         else p.install(key,route);
     }
-    if (p.transfers.isEmpty() && p.installation.isEmpty()) writer.reset();
+    releaseWriter();
     if (!problem.isEmpty()) return error(3,problem);
     return {{"accepted",true}};
 }

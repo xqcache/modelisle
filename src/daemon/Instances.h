@@ -16,6 +16,7 @@ class Instances : public QObject {
         QSharedPointer<QLockFile> lease, engineLease;
         QString leaseKey, draftEvidence;
         QSharedPointer<Telemetry> telemetry;
+        QMap<QString,QSharedPointer<QLockFile>> shardLeases;
     };
     QMap<QString, Instance> jobs;
     QNetworkAccessManager loopback;

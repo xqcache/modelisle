@@ -1,4 +1,5 @@
 #include "Data.h"
+#include "ComponentScope.h"
 #include "engine/Registry.h"
 #ifdef Q_OS_WIN
 #include <cstdlib>
@@ -220,7 +221,7 @@ bool validProfile(const Map &p) {
 #ifdef Q_OS_WIN
 Guard::Guard() : lock(path("run/studio-windows/library.lock")) {
     lock.setStaleLockTime(0);
-    locked = lock.tryLock();
+    locked = under(home(),"run/studio-windows") && QDir().mkpath(path("run/studio-windows")) && lock.tryLock();
 }
 Guard::~Guard() = default;
 #else
@@ -299,7 +300,7 @@ static void describeEditions(List &result, const QStringList &keys) {
             auto m = result.at(i).toMap();
             if (m.value("editionFlags").toStringList().isEmpty() && editions.contains(stems.at(i)))
                 m["editionFlags"] = QStringList{"regular"};
-            if (indices.size() > 1) {
+            if (indices.size() > 1 && (prefix!=keys.at(i) || !m.contains("sharedShard"))) {
                 auto label = keys.at(i).mid(offset);
                 const auto quant = m.value("quant").toString();
                 if (label.size() > quant.size() + 1 && label.endsWith(quant, Qt::CaseInsensitive))
@@ -313,6 +314,15 @@ static void describeEditions(List &result, const QStringList &keys) {
     }
 }
 
+// Bare MTP heads and component directories are not independent weights.
+// MTP, no-MTP and IMATRIX between a model name and a quantization are edition tags.
+bool weightAccessory(const QString &relative) {
+    static const QRegularExpression auxiliary(
+        R"((?:^|[/_. -])(?:lora[s]?|lycoris|adapter|controlnet|mmproj|draft|dflash2?|projector|vae|tokenizer|text[-_ ]?encoders?(_\d+)?|clip(_[lg])?|ae|t5xxl|encoder|embedding[s]?)(?:[/_. -]|$)|(?:^|/)(?:mtp|imatrix)(?:[/_. -]|$)|(?:^|[._ -])mtp[-_. ](?:head|module|predictor|only|weights?)(?:[._ -]|$)|(?:^|[-_. ])(?:mtp|imatrix)\.gguf$)",
+        QRegularExpression::CaseInsensitiveOption);
+    return auxiliary.match(relative).hasMatch();
+}
+
 static List variants(const QString &repo, const QString &rev, const List &siblings) {
     if (!safeRepo(repo))
         return {};
@@ -322,10 +332,19 @@ static List variants(const QString &repo, const QString &rev, const List &siblin
                                       QRegularExpression::CaseInsensitiveOption);
     QMap<QString, QMap<int, Map>> groups;
     QMap<QString, int> counts;
+    // Some split GGUF layouts share a separately named lookup table across
+    // quantizations. Only accept explicit component names with a matching stem.
+    static const QRegularExpression tableName(
+        R"(^(.+)[-_.](n[-_]?gram|ple)[-_.]((?:I?Q\d[\w]*|BF16|F16|F32))\.gguf$)",
+        QRegularExpression::CaseInsensitiveOption);
+    struct Table { QString stem, label; Map file; QString folder; };
+    QList<Table> tables;
+    QSet<QString> listed;
     List projectors;
     for (const auto &v : siblings) {
         auto file = v.toMap();
         const QString name = file.value("rfilename").toString();
+        listed.insert(name.toLower());
         auto lfs = file.value("lfs").toMap();
         auto hash = lfs.value("sha256").toString();
         auto size = file.value("size", lfs.value("size")).toLongLong();
@@ -344,11 +363,18 @@ static List variants(const QString &repo, const QString &rev, const List &siblin
                 projectors.append(item);
             continue;
         }
-        if (name.startsWith("MTP/", Qt::CaseInsensitive) || base.contains("dflash", Qt::CaseInsensitive) ||
-            base.contains("ngram", Qt::CaseInsensitive) || base.contains("imatrix", Qt::CaseInsensitive))
+        const auto table = tableName.match(base);
+        if (table.hasMatch()) {
+            const auto role = table.captured(2).startsWith('n',Qt::CaseInsensitive) ? QString("N-gram") : QString("PLE");
+            tables.append(Table{table.captured(1),role+" "+table.captured(3).toUpper(),item,ComponentScope::tableFolder(name)});
+            continue;
+        }
+        if (weightAccessory(name) || base.contains("dflash", Qt::CaseInsensitive) ||
+            base.contains("ngram", Qt::CaseInsensitive))
             continue;
         auto match = split.match(name);
         auto key = match.hasMatch() ? name.left(match.capturedStart()) : name.chopped(5);
+        if (base.contains("imatrix", Qt::CaseInsensitive) && !q.match(key).hasMatch()) continue;
         int index = match.hasMatch() ? match.captured(1).toInt() : 1;
         int total = match.hasMatch() ? match.captured(2).toInt() : 1;
         if (total < 1 || index < 1 || index > total || groups[key].contains(index) ||
@@ -361,39 +387,79 @@ static List variants(const QString &repo, const QString &rev, const List &siblin
     }
     List result;
     QStringList keys;
+    QList<ComponentScope::Scope> identities;
+    for (auto it=groups.cbegin();it!=groups.cend();++it)
+        identities<<ComponentScope::identity(it.key());
     for (auto it = groups.cbegin(); it != groups.cend(); ++it) {
-        if (counts.value(it.key()) != it.value().size())
-            continue;
         auto match = q.match(it.key());
+        const bool complete = counts.value(it.key()) == it.value().size();
+        QList<Table> choices;
+        if (complete) {
+            choices.append(Table{});
+        } else if (counts.value(it.key())==2 && it.value().size()==1 && it.value().contains(1) &&
+                   match.hasMatch() && !listed.contains(it.key().toLower()+"-00002-of-00002.gguf")) {
+            // A listed but unverifiable second shard must never be substituted.
+            const auto stem = it.key().left(match.capturedStart()).section('/',-1);
+            const auto target=ComponentScope::identity(it.key());
+            QPair<bool,qsizetype> best{};
+            for (const auto &t:tables) {
+                const auto score=qMakePair(t.folder==target.folder,t.stem.size());
+                if (score<best || !ComponentScope::tableMatches(t.stem,stem,identities,t.folder,target)) continue;
+                if (score>best) { choices.clear(); best=score; }
+                choices.append(t);
+            }
+            QHash<QString,int> seen;
+            for (const auto &t:choices) ++seen[t.label];
+            choices.removeIf([&](const Table &t){return seen.value(t.label)>1;});
+        }
+        if (choices.isEmpty()) continue;
         QString quant = match.hasMatch() ? match.captured(1) : it.key().section('/', -1).right(32);
         auto familyName = family(repo + " " + it.key());
-        QString id = "hf-" + digest(repo + "/" + it.key()).left(20);
         List files;
         qint64 bytes = 0;
         for (auto &f : it.value()) {
             files << f;
             bytes += f.value("size").toLongLong();
         }
-        if (!projectors.isEmpty())
-            files << projectors.first();
-        Map m{{"repo", repo},
-              {"family", familyName},
-              {"quant", quant},
-              {"id", id},
-              {"alias", "local/" + id},
-              {"files", files},
-              {"revision", rev},
-              {"bytes", bytes},
-              {"image", !projectors.isEmpty()},
-              {"parts", it.value().size()}};
-        if (!rev.isEmpty() && !projectors.isEmpty())
-            m["projectors"] = projectors;
-        if (!familyName.isEmpty() && !isXiaomiOcr(m))
-            m["draft"] = "_shared/DFlash2/" + familyName;
-        keys << it.key();
-        result << m;
+        const auto projection=ComponentScope::projectors(ComponentScope::identity(it.key()),identities,projectors);
+        const auto &compatible=projection.choices;
+        for (const auto &choice:choices) {
+            auto parts=files;
+            const auto extra=choice.file.value("path").toString();
+            const auto id="hf-"+digest(repo+"/"+it.key()+(extra.isEmpty()?QString():"\n"+extra)).left(20);
+            if (!extra.isEmpty()) parts << choice.file;
+            if (!compatible.isEmpty() && !projection.manual)
+                parts << compatible.first();
+            Map m{{"repo", repo},
+                  {"family", familyName},
+                  {"quant", quant},
+                  {"id", id},
+                  {"alias", "local/" + id},
+                  {"files", parts},
+                  {"revision", rev},
+                  {"bytes", bytes+choice.file.value("size").toLongLong()},
+                  {"image", !compatible.isEmpty() && !projection.manual},
+                  {"parts", counts.value(it.key())}};
+            if (!extra.isEmpty()) m["sharedShard"]=choice.label;
+            if (!rev.isEmpty() && !compatible.isEmpty()) {
+                m["projectors"] = compatible;
+                if (projection.manual) m["confirmProjector"] = true;
+            }
+            if (!familyName.isEmpty() && !isXiaomiOcr(m))
+                m["draft"] = "_shared/DFlash2/" + familyName;
+            keys << it.key();
+            result << m;
+        }
     }
     describeEditions(result, keys);
+    for (auto &entry:result) {
+        auto model=entry.toMap();
+        if (!model.contains("sharedShard")) continue;
+        auto label=model.value("editionLabel").toString();
+        if (label==model.value("quant").toString()) label.clear();
+        model["editionLabel"]=(label.isEmpty()?QString():label+" · ")+model.value("sharedShard").toString();
+        entry=model;
+    }
     std::stable_sort(result.begin(), result.end(), [](const QVariant &a, const QVariant &b) {
         return a.toMap().value("bytes").toLongLong() < b.toMap().value("bytes").toLongLong();
     });

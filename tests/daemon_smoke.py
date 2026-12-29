@@ -76,6 +76,34 @@ with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp
         cache.write_text(json.dumps(dict(metadata, siblings=blobs + [duplicate])))
         assert len(call("versions", repo, "--offline")["items"]) == 2
         call("pull", repo, "--quant", "Q4_K_M", "--offline", "--dry-run", code=3)
+        editions = ["Model-Q8_0.gguf", "Model-MTP-Q8_0.gguf", "Model-no-MTP-Q8_0.gguf",
+                    "Model-IMATRIX-MTP-Q8_0.gguf"]
+        extras = ["MTP/head.gguf", "v2/MTP/Model-Q8_0.gguf", "mtp-Q8_0.gguf",
+                  "Model-MTP-head-Q8_0.gguf", "Model-LoRA-Q8_0.gguf", "Model.imatrix.gguf",
+                  "imatrix-Q8_0.gguf", "imatrix/Model-Q8_0.gguf"]
+        cache.write_text(json.dumps(dict(metadata, siblings=[dict(blobs[0], rfilename=name)
+                                                             for name in editions + extras])))
+        choices = call("versions", repo, "--offline")["items"]
+        assert len(choices) == len(editions), choices
+        for choice in choices:
+            preview = call("pull", repo, "--id", choice["id"], "--offline", "--dry-run")
+            assert preview["files"][0]["path"] == choice["weight"]
+            assert choice["weight"].split("/")[-1] in editions
+        call("pull", repo, "--quant", "Q8_0", "--offline", "--dry-run", code=3)
+        cache.write_text(json.dumps(dict(metadata, siblings=[dict(blobs[0], rfilename=f)
+                         for f in ("alpha-Q4_0.gguf", "beta-Q4_0.gguf", "mmproj-f16.gguf")])))
+        option = call("versions", repo, "--offline")["items"][0]
+        assert option["confirmProjector"] and option["projectors"] == ["mmproj-f16.gguf"]
+        manual = ["pull", repo, "--offline", "--dry-run", "--id", option["id"]]
+        assert len(call(*manual)["files"]) == 1
+        assert call(*manual, "--projector", "mmproj-f16.gguf")["files"][-1]["role"] == "vision"
+        call(*manual, "--projector", "no.gguf", code=4)
+        for count in (128, 384, 512):
+            group = [dict(blobs[0], rfilename=f"Dense-Q4_K_M-{idx:05d}-of-{count:05d}.gguf")
+                     for idx in range(1, count+1)]
+            cache.write_text(json.dumps(dict(metadata, siblings=group)))
+            preview = call("pull", repo, "--offline", "--dry-run")
+            assert len(preview["files"]) == count and not call("downloads")["items"]
         cache.write_text(json.dumps(metadata))
         plan = call("run", repo, "--dry-run", "--direct")
         assert plan["downloadModel"] and not plan["proxy"] and plan["revision"] == rev
@@ -189,6 +217,11 @@ with tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as tmp
         first = call("serve", str(weights), "-d")
         assert call("serve", str(weights), "-d")["reused"]
         assert call("run", str(weights), "hello")["answer"] == "hello"
+        assert call("run", str(weights), "stop")["complete"]
+        for reason in ("length", "error", "interrupted"):
+            failure = call("run", str(weights), reason, code=1)
+            assert not failure["complete"] and failure["finishReason"] == reason, failure
+            assert failure["partial"] == reason, failure
         assert call("run", str(weights), stdin="input")["answer"] == "input"
         assert call("chat", "list")["items"] == []
         # The daemon now persists energy and counters here, even without a chat archive.

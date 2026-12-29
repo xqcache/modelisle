@@ -167,6 +167,46 @@ class ChatTests : public QObject {
         QVERIFY(body.contains("\"enable_thinking\":false"));
         chat.cancel();
     }
+    void unfinished_data() {
+        QTest::addColumn<QByteArray>("ending");
+        QTest::addColumn<QString>("expected");
+        QTest::newRow("limit-and-trailer")
+            << QByteArray("data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n"
+                          "data: {\"usage\":{\"prompt_tokens\":9}}\n\ndata: [DONE]\n\n")
+            << QString("已达到输出上限");
+        QTest::newRow("in-band-error")
+            << QByteArray("data: {\"error\":{\"message\":\"worker failed\"}}\n\ndata: [DONE]\n\n")
+            << QString("生成失败 · worker failed");
+        QTest::newRow("eof") << QByteArray() << QString("生成中断");
+        QTest::newRow("broken-json") << QByteArray("data: {\"choices\":\n\ndata: [DONE]\n\n") << QString("生成失败");
+    }
+    void unfinished() {
+        QFETCH(QByteArray,ending);
+        QFETCH(QString,expected);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        qputenv("LLM_STUDIO_HOME",home.path().toUtf8());
+        QTcpServer server;
+        server.setProxy(QNetworkProxy::NoProxy);
+        QVERIFY(server.listen(QHostAddress::LocalHost,0));
+        Session chat(server.serverPort());
+        QVERIFY(chat.send("test",{}));
+        QTRY_VERIFY(server.hasPendingConnections());
+        auto *peer=server.nextPendingConnection();
+        QTRY_VERIFY(peer->peek(65536).contains("test"));
+        peer->readAll();
+        const auto body=QByteArray("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")+ending;
+        peer->write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: "
+                    +QByteArray::number(body.size())+"\r\n\r\n"+body);
+        peer->disconnectFromHost();
+        QTRY_VERIFY(!chat.generating());
+        QCOMPARE(chat.property("answer").toString(),QString("partial"));
+        QVERIFY2(chat.property("result").toString().startsWith(expected),qPrintable(chat.property("result").toString()));
+        QVERIFY(chat.property("archives").toList().isEmpty());
+        QVERIFY(chat.send("next",{}));
+        QVERIFY(chat.property("pastTurns").toList().isEmpty());
+        chat.cancel();
+    }
     void stream() {
         QTemporaryDir home;
         QVERIFY(home.isValid());

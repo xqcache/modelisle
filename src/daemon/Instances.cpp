@@ -1,4 +1,5 @@
 #include "models/ModelHealth.h"
+#include "engine/ShardView.h"
 #include "core/Language.h"
 #include "Instances.h"
 #include "Telemetry.h"
@@ -71,14 +72,15 @@ Launch llamaServer(const QString &file, const QString &vision, const Map &info, 
     return {server,args};
 }
 #ifdef Q_OS_MACOS
-Launch splashServer(const QString &, const QString &, const Map &info, Map const &profile) {
+Launch splashServer(const QString &first, const QString &vision, const Map &info, Map const &profile) {
     const auto *spec=Registry::find("splash");
     QFile script(":/scripts/splash-control.py");
     if (!script.open(QIODevice::ReadOnly) || !LaunchProfile::installed(spec->id)) return {};
     auto options=profile;
     options["port"]=info["port"];
     options["maxContext"]=QString::number(info["context"].toInt()/1024)+"K";
-    Map job{{"settings",Map{{"active",info["modelId"]},{"cache",settings()["cache"]}}},{"profile",options}};
+    Map job{{"settings",Map{{"active",info["modelId"]},{"cache",settings()["cache"]}}},{"profile",options},
+            {"firstWeight",first},{"projector",vision}};
     const auto source=QStringLiteral("import sys,os\n__file__=os.path.join(os.getcwd(),'splash-control.py')\nsys.path.insert(0,os.getcwd())\n")+
         QString::fromUtf8(script.readAll());
     return {path(spec->python),{"-I","-B","-c",source,"worker",
@@ -149,8 +151,10 @@ Map Instances::launch(const Map &req) {
     if (!adapter) return error(4,"No daemon adapter for requested engine");
     auto model = req.value("model").toString();
     QString weights, vision, modelId, draftEvidence;
-    Map saved;
+    Map saved, selected;
+    QString shared;
     qint64 bytes = 0;
+    QStringList rawFiles;
     int count = 0;
     const auto file = req.value("file").toString();
     if (!file.isEmpty()) {
@@ -159,12 +163,13 @@ Map Instances::launch(const Map &req) {
             return error(2,"Expected absolute GGUF path");
         QFileInfo info(file);
         weights = info.canonicalFilePath();
-        bytes = info.size();
+        rawFiles=ShardView::rawFiles(weights,bytes);
+        if (rawFiles.isEmpty()) return error(4,"Select a readable GGUF file or the first shard of a complete split");
+        rawFiles.removeFirst();
         model = QFileInfo(weights).completeBaseName();
     } else {
         const auto entries = read("config/models.json").value("models").toList();
         const auto requestedId = req.value("modelId").toString();
-        Map selected;
         for (auto &v : entries) {
             auto m = v.toMap();
             if (!requestedId.isEmpty()) {
@@ -185,14 +190,15 @@ Map Instances::launch(const Map &req) {
             if (!draft.isEmpty() && saved.value("draftEnabled",true).toBool() && !DraftFiles::validFolder(draft))
                 return error(4,"Invalid draft component");
         } else if (isXiaomiOcr(selected)) saved["ocr"]=true;
-        const auto problem=ModelHealth::blocker(ModelHealth::report(selected,engine,false,saved),Language::chinese(settings().value("language").toString()));
+        const auto report=ModelHealth::report(selected,engine,false,saved);
+        const auto problem=ModelHealth::blocker(report,Language::chinese(settings().value("language").toString()));
+        bytes=report.value("requiredBytes").toLongLong();
         if (!problem.isEmpty()) return error(4,problem);
         saved.remove("draftPath");
         if (engine=="llama" && !DraftFiles::binding(selected,engine).isEmpty()) {
             const auto draft=DraftFiles::ggufPath(selected);
             if (draft.isEmpty()) return error(4,"Missing or invalid DFlash2 GGUF component");
             saved["draftPath"]=draft;
-            bytes+=QFileInfo(draft).size();
         }
         if (!DraftFiles::binding(selected,engine).isEmpty() && (engine!="splash" || saved.value("draftEnabled",true).toBool()))
             draftEvidence=DraftSources::evidenceKey(selected,engine);
@@ -210,9 +216,13 @@ Map Instances::launch(const Map &req) {
                 return error(4,"Missing or incomplete component: "+rel);
             if (role == "vision") vision = item.absoluteFilePath();
             else if (++count == 1 || item.absoluteFilePath()<weights) weights = item.absoluteFilePath();
-            bytes += item.size();
         }
         if (count != selected.value("parts",count).toInt()) return error(4,"Missing model shards");
+        if (selected.contains("sharedShard")) {
+            const auto target=LaunchLog::target(selected,false);
+            weights=target.weight;
+            shared=target.shared;
+        }
     }
     if (model.isEmpty() || model.size()>256 || !QFileInfo(weights).isFile() || bytes <= 0)
         return error(4,"No readable model weights");
@@ -223,7 +233,7 @@ Map Instances::launch(const Map &req) {
     if (engine=="splash" && ctx%1024) return error(2,"Splash context must be a multiple of 1024");
     const int port = req.value("port",0).toInt();
     if (ctx < 512 || ctx > 1048576 || (port && (port < 1024 || port > 65535))) return error(2,"Invalid port or context");
-    auto id = LaunchLog::instanceId(engine,weights,vision,ctx);
+    auto id = LaunchLog::instanceId(engine,weights,vision,ctx,shared);
     const bool temporary = req.value("temporary").toBool();
     if (jobs.contains(id) && jobs[id].child) {
         auto &job = jobs[id];
@@ -279,6 +289,19 @@ Map Instances::launch(const Map &req) {
         lease->setStaleLockTime(0);
         if (!lease->tryLock()) return error(3,"Model in use");
     }
+    QMap<QString,QSharedPointer<QLockFile>> shardLeases;
+    for (const auto &part:rawFiles) {
+        const auto key=ModelRemoval::fileLeaseKey(part);
+        QSharedPointer<QLockFile> partLease;
+        for (const auto &j:jobs)
+            if (j.child && j.shardLeases.contains(key)) partLease=j.shardLeases.value(key);
+        if (!partLease) {
+            partLease=QSharedPointer<QLockFile>::create(path("run/model-"+digest(key)+".lock"));
+            partLease->setStaleLockTime(0);
+            if (!partLease->tryLock()) return error(3,"Model shard in use");
+        }
+        shardLeases.insert(key,partLease);
+    }
     QSharedPointer<QLockFile> engineLease;
     for (const auto &j : jobs)
         if (j.child && j.info.value("engine")==engine) engineLease=j.engineLease;
@@ -287,9 +310,14 @@ Map Instances::launch(const Map &req) {
         engineLease->setStaleLockTime(0);
         if (!engineLease->tryLock()) return error(3,"Engine busy");
     }
-    const auto launch = adapter(weights,vision,info,saved);
-    if (launch.program.isEmpty()) return error(4,"Engine executable missing");
     auto *p = new QProcess(this);
+    auto first=weights;
+    if (!ShardView::prepare(selected,path("models"),*p,first,shared)) {
+        delete p;
+        return error(4,"Cannot prepare shared GGUF shards. Check file pairing and filesystem link support.");
+    }
+    const auto launch = adapter(first,vision,info,saved);
+    if (launch.program.isEmpty()) { delete p; return error(4,"Engine executable missing"); }
     p->setWorkingDirectory(engine=="splash" ? path(Registry::find(engine)->directory()) : home());
     p->setStandardInputFile(QProcess::nullDevice());
     p->setProcessChannelMode(QProcess::MergedChannels);
@@ -311,6 +339,7 @@ Map Instances::launch(const Map &req) {
     }
     auto &job = jobs[id];
     job = {p,info,{},bytes,false,lease,engineLease,leaseKey,draftEvidence};
+    job.shardLeases=shardLeases;
     job.telemetry=QSharedPointer<Telemetry>::create(job.info,p->processId());
     job.activity.start();
     connect(p,&QProcess::finished,this,[this,id,p,vision,log] {
@@ -321,6 +350,7 @@ Map Instances::launch(const Map &req) {
         else {
             j.child = nullptr;
             j.lease.clear();
+            j.shardLeases.clear();
             j.engineLease.clear();
             j.info["state"] = "failed";
             const auto type=LaunchLog::rejectedProjector(j.info.value("engine").toString(),log,vision);

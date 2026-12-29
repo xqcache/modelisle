@@ -92,17 +92,118 @@ void Pictures::interrupt() {
     for (auto t : transfers)
         t->interruptForExit();
 }
-void Pictures::configure(Map options) {
-    if (blocked())
-        return;
-    options["profiles"] = profiles;
-    if (!write("config/pictures.json", options)) {
-        emit message("无法保存图片配置");
-        return;
+bool Pictures::readConfiguration(Map &options,List &models) const {
+    const QString name="config/pictures.json";
+    if (!under(home(),name)) return false;
+    QFile file(path(name));
+    options.clear();
+    models.clear();
+    if (!file.exists()) return true;
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const auto doc=QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject()) return false;
+    options=doc.object().toVariantMap();
+    if (options.contains("profiles") && !doc.object().value("profiles").isArray()) return false;
+    models=options.take("profiles").toList();
+    QSet<QString> ids;
+    for (const auto &entry:models) {
+        const auto key=idOf(entry.toMap());
+        if (key.isEmpty() || ids.contains(key)) return false;
+        ids.insert(key);
     }
-    options.remove("profiles");
-    const bool idleChanged=settings.value("idle",5)!=options.value("idle",5);
-    settings = options;
+    return true;
+}
+
+void Pictures::refreshConfiguration() {
+    Map options;
+    List rows;
+    if (!readConfiguration(options,rows) || (settings==options && profiles==rows)) return;
+    settings=options;
+    profiles=rows;
+    scan();
+}
+
+QString Pictures::profileVersion(QString key) const {
+    return digest(QString::fromUtf8(json(profile(key))));
+}
+
+// The GUI and the background service share this file. Hold the lock only
+// around the fresh read, conflict checks and one atomic write (never a download).
+bool Pictures::saveConfiguration(const Map &changes,const List &edits,bool automatic,QString expected) {
+    if (blocked()) return false;
+    QLockFile writer(path("run/pictures-write.lock"));
+    writer.setStaleLockTime(0);
+    auto fail=[&](const QString &why) {
+        if (writer.isLocked()) writer.unlock();
+        emit message(why);
+        return false;
+    };
+    if (!under(home(),"run/pictures-write.lock") || !QDir().mkpath(path("run")) || !writer.tryLock(500))
+        return fail("图片配置正忙，请重试");
+    Map latest;
+    List rows;
+    if (!readConfiguration(latest,rows)) return fail("图片配置无法读取，已保留原文件");
+    auto index=[&](const QString &key) {
+        for (int i=0;i<rows.size();++i) if (idOf(rows[i].toMap())==key) return i;
+        return -1;
+    };
+    auto conflict=[&]() {
+        writer.unlock();
+        refreshConfiguration();
+        return fail("图片配置已在其他窗口更改，请重新打开后再试");
+    };
+    for (auto it=changes.cbegin();it!=changes.cend();++it) {
+        const auto key=it.key();
+        if (key=="profiles" || it.value()==settings.value(key)) continue;
+        if (settings.value(key)!=latest.value(key) && latest.value(key)!=it.value()) return conflict();
+        if (key=="selected" && !it.value().toString().isEmpty() && index(it.value().toString())<0) return conflict();
+        latest[key]=it.value();
+    }
+    for (const auto &v:edits) {
+        auto edit=v.toMap();
+        const auto key=idOf(edit);
+        const int existing=index(key);
+        if (automatic) {
+            if (std::any_of(rows.cbegin(),rows.cend(),[&](const QVariant &row) {
+                    return row.toMap().value("model")==edit.value("model");
+                })) continue;
+            if (existing>=0) return conflict();
+        } else {
+            if (expected.isEmpty()) expected=profileVersion(key);
+            if (expected!=digest(QString::fromUtf8(json(rows.value(existing).toMap())))) return conflict();
+            if (existing>=0) rows.removeAt(existing);
+        }
+        if (edit.value("remove").toBool()) {
+            if (existing<0) return conflict();
+            if (latest.value("selected")==key)
+                latest["selected"]=rows.isEmpty()?QString():idOf(rows.first().toMap());
+            continue;
+        }
+        QSet<QString> names;
+        for (const auto &entry:rows) names.insert(entry.toMap().value("name").toString());
+        const auto base=edit.value("name").toString();
+        if (!automatic && names.contains(base)) return fail("配置名称已经存在，请使用其他名称");
+        for (int i=2;names.contains(edit.value("name").toString());++i)
+            edit["name"]=base+QString(" (%1)").arg(i);
+        if (automatic) rows.append(edit);
+        else rows.prepend(edit);
+        if (!automatic || index(latest.value("selected").toString())<0)
+            latest["selected"]=idOf(rows.first().toMap());
+    }
+    auto record=latest;
+    record["profiles"]=rows;
+    if (!write("config/pictures.json",record)) return fail("配置写入失败");
+    writer.unlock();
+    profiles=rows;
+    settings=latest;
+    emit catalogChanged();
+    return true;
+}
+
+void Pictures::configure(Map options) {
+    const auto oldIdle=settings.value("idle",5);
+    if (!saveConfiguration(options,{})) return;
+    const bool idleChanged=oldIdle!=settings.value("idle",5);
     if (shared() && loaded() && idleChanged) remote({{"action","reload"}});
     else if (!shared() && loaded() && jobs.isEmpty()) {
         idle.stop();
@@ -110,7 +211,6 @@ void Pictures::configure(Map options) {
         if (minutes >= 0)
             idle.start(minutes * 60000);
     }
-    emit catalogChanged();
 }
 Map Pictures::profile(QString key) const {
     for (const auto &v : profiles)
@@ -134,54 +234,21 @@ QString Pictures::resolve(QString file) const {
         return path(file);
     return {};
 }
-bool Pictures::saveProfile(Map m) {
-    return storeProfile(m, true);
-}
-bool Pictures::storeProfile(Map m, bool select) {
-    if (blocked())
-        return false;
-    auto name = m.value("name").toString().trimmed();
-    auto key = idOf(m);
-    if (name.isEmpty() || key.isEmpty()) {
+bool Pictures::saveProfile(Map m,QString expected) {
+    const auto name=m.value("name").toString().trimmed();
+    if (name.isEmpty() || idOf(m).isEmpty()) {
         emit message("请填写名称并选择模型");
         return false;
     }
     if (!m.value("remove").toBool()) {
-        for (auto v : profiles)
-            if (v.toMap().value("name") == name && idOf(v.toMap()) != key) {
-                emit message("配置名称已经存在，请使用其他名称");
-                return false;
-            }
-        m["name"] = name;
-        auto error = validate(m);
+        m["name"]=name;
+        const auto error=validate(m);
         if (!error.isEmpty()) {
             emit message(error);
             return false;
         }
     }
-    List updated;
-    for (auto v : profiles)
-        if (idOf(v.toMap()) != key)
-            updated << v;
-    if (!m.value("remove").toBool()) {
-        if (select) updated.prepend(m);
-        else updated.append(m);
-    }
-    auto old = profiles;
-    profiles = updated;
-    auto options = settings;
-    if (select || profile(settings.value("selected").toString()).isEmpty())
-        options["selected"] = updated.isEmpty() ? QString() : idOf(updated.first().toMap());
-    options["profiles"] = profiles;
-    if (!write("config/pictures.json", options)) {
-        profiles = old;
-        emit message("配置写入失败");
-        return false;
-    }
-    options.remove("profiles");
-    settings = options;
-    emit catalogChanged();
-    return true;
+    return saveConfiguration({},{m},false,expected);
 }
 QString Pictures::estimate(double bytes) const {
     if (bytes <= 0)

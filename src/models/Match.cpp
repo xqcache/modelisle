@@ -94,39 +94,39 @@ double Match::Device::budget() const {
     return qMax(0., ram - qMax(3., ram * .20) - 2.);
 }
 
+bool Match::selectableLanguage(const Map &m) {
+    const auto repo=m.value("repo").toString();
+    auto title=repo.section('/',-1);
+    static const QRegularExpression edition(R"((^|[-_. ])(?:mtp|imatrix)(?=$|[-_. ]))",
+                                            QRegularExpression::CaseInsensitiveOption);
+    title.remove(edition);
+    if (attachment(title) || weightAccessory(m.value("quant").toString())) return false;
+    int found=0;
+    for (const auto &v : m.value("files").toList()) {
+        const auto f=v.toMap();
+        if (f.value("role")!="weight") continue;
+        const auto file=f.value("path").toString();
+        if (weightAccessory(file.startsWith(repo+"/")?file.mid(repo.size()+1):file)) return false;
+        ++found;
+    }
+    return found>0 && found==m.value("parts",found).toInt() && m.value("bytes").toLongLong()>0;
+}
+
 Map Match::language(const Device &d, const List &variants) {
     if (d.ram <= 0) return unavailable("无法读取本机内存，请手动选择");
     Map best;
     int high = -1;
-    bool over = false, missing = false;
+    bool over = false, missing = false, manual = false;
     for (int i = 0; i < variants.size(); ++i) {
         const auto m = variants[i].toMap();
         const auto label = m.value("quant").toString();
-        const auto files = m.value("files").toList();
-        const auto repo = m.value("repo").toString();
-        // Mixed repositories often advertise MTP or IMATRIX in the title.
-        // Keep excluding auxiliary files by their own names below.
-        static const QRegularExpression edition(R"((^|[-_. ])(?:mtp|imatrix)(?=$|[-_. ]))",
-                                                QRegularExpression::CaseInsensitiveOption);
-        auto title = repo.section('/', -1);
-        if (!parameterScale(title).isEmpty()) title.remove(edition);
-        if (files.isEmpty() || attachment(label) || attachment(title)) continue;
-        bool skip = false;
-        int weightsFound = 0;
-        for (const auto &v : files) {
-            const auto f = v.toMap();
-            if (f.value("role") != "weight") continue;
-            ++weightsFound;
-            const auto path = f.value("path").toString();
-            if (attachment(path.startsWith(repo + "/") ? path.mid(repo.size() + 1) : path)) skip = true;
-        }
-        if (!weightsFound || weightsFound != m.value("parts",weightsFound).toInt()) continue;
+        if (!selectableLanguage(m)) continue;
+        const auto repo=m.value("repo").toString();
         const auto weights = m.value("bytes").toDouble() / GiB;
-        if (skip || weights <= 0) continue;
         const auto projections = m.value("projectors").toList();
         int projection = -1, quality = -1;
         double size = weights;
-        for (int j = 0; j < projections.size(); ++j) {
+        for (int j = 0; !m.value("confirmProjector").toBool() && j < projections.size(); ++j) {
             const auto p = projections[j].toMap();
             const auto cost = p.value("size").toDouble() / GiB;
             const int score = precision(p.value("path").toString().section('/', -1));
@@ -142,12 +142,17 @@ Map Match::language(const Device &d, const List &variants) {
             continue;
         }
         int score = fit(d, size, label);
-        if (score < 0) { over = true; continue; }
+        if (score < 0) {
+            over = true;
+            manual |= variants.size()==1 && weights>0;
+            continue;
+        }
         if (projection >= 0) score += 30;
         if (score <= high) continue;
         high = score;
         auto why = estimate(d, size);
         if (projection >= 0) why += " · 含视觉投影";
+        else if (m.value("confirmProjector").toBool()) why += " · 请确认视觉投影归属";
         else if (!projections.isEmpty()) why += " · 仅文本可放下";
         const auto editionName = m.value("editionLabel").toString();
         best = {{"ok",true}, {"index",i}, {"score",score}, {"repo",repo},
@@ -156,8 +161,10 @@ Map Match::language(const Device &d, const List &variants) {
                 {"context",context(d, m, size)}, {"reason",why}};
     }
     if (!best.isEmpty()) return best;
-    return unavailable(missing ? "缺少必需的视觉投影，请先补齐组件" :
+    auto result=unavailable(missing ? "缺少必需的视觉投影，请先补齐组件" :
                        over ? "可用版本预计超出内存预算，请选择更小的模型" : "未找到可确认的主模型权重，请手动选择");
+    if (manual) result["manualDownload"]=true;
+    return result;
 }
 
 Map Match::tool(const Device &d, const List &tools, const Map &model, const QString &required,

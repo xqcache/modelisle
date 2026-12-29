@@ -159,7 +159,8 @@ QString render(const QString &topic) {
         option("    --alias NAME","Use a model alias","按别名选择");
     }
     if (topic=="verify") option("    --sha256","Verify local hashes","完整校验文件");
-    if (topic=="repair" || update) option("    --file PATH","Only this repository file","仅处理指定仓库文件");
+    if (topic=="repair") option("    --file PATH","Repair only this repository file","仅修复指定仓库文件");
+    if (update) option("    --file PATH","Update a file or its changed shard group","更新指定文件，变更的权重分片一起更新");
     if (topic=="repair") {
         option("    --from PATH","Restore --file from a local copy","从本地文件恢复");
         option("    --direct | --proxy URL","Set download route","指定下载方式");
@@ -254,6 +255,7 @@ QString render(const QString &topic) {
     if (topic=="gateway start") option("    --port PORT","Listen on this port (default: 11435)","设置监听端口，默认 11435");
     if (pull || update || topic=="serve") option("-d","Run in the background","在后台运行");
     if (versions || run) option("    --quant Q","Select a quantization, e.g. Q4_K_M","指定量化类型，例如 Q4_K_M");
+    if (pull) option("    --projector FILE","Select a repository-relative vision file with --id","配合 --id 指定仓库内的视觉投影文件");
     if (versions) option("    --id ID","Select an exact edition from 'modelisle versions'","指定 modelisle versions 列出的版本 ID");
     if (metadata || run) option("    --offline","Use only local files and cached metadata","仅使用本地文件和缓存的元数据");
     if (metadata || run || engine || topic=="engine check") {

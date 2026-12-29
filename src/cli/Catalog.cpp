@@ -113,11 +113,17 @@ void completed(Map row, bool quiet=false, const QString &revision={}) {
     else if (!json) send(stderr,(where.mid(1)+"\n").toUtf8());
 }
 
-void watch(const QString &id, bool quiet=false, const QString &revision={}, bool draft=false) {
+void watch(const Map &job, bool quiet=false, const QString &revision={}, bool draft=false, QStringList repairs={}) {
+    const auto id=idOf(job);
+    const auto operation=job.value("operationId").toString();
+    if (operation.isEmpty()) fail(3,tr("Cannot track this download. Restart the daemon when idle.",
+                                    "后台未返回任务编号，无法确认结果。请在空闲时重启后台。"));
     DownloadProgress progress;
     QString lastPhase;
     for (;;) {
-        auto row = request({{"action","status"},{"id",id}});
+        auto row = request({{"action","status"},{"id",id},{"operationId",operation}});
+        if (row.value("operationId")!=operation || idOf(row)!=id)
+            fail(3,tr("Download changed","下载任务已变更"));
         auto phase = row["phase"].toString();
         if (phase != lastPhase) {
             progress.finish();
@@ -128,9 +134,19 @@ void watch(const QString &id, bool quiet=false, const QString &revision={}, bool
         }
         if (phase=="completed") {
             if (draft && row.value("kind")!="draft") fail(3,tr("Draft operation interrupted","DFlash2 更新中断"));
+            if (!repairs.isEmpty()) {
+                for (const auto &v : ModelHealth::modelById(id).value("files").toList()) {
+                    const auto file=v.toMap();
+                    if (repairs.contains(file.value("path").toString()) &&
+                        ModelHealth::ok(ModelHealth::inspect(file,false).value("state").toString()))
+                        repairs.removeAll(file.value("path").toString());
+                }
+                if (!repairs.isEmpty()) fail(4,tr("Repair incomplete","修复未完成"));
+            }
             return completed(row,quiet,revision);
         }
-        if (phase=="失败") fail(1,row["error"].toString());
+        if (phase=="canceled") throw Failure{130,tr("Download canceled","下载已取消"),row};
+        if (phase=="失败") throw Failure{1,row["error"].toString(),row};
         if (phase=="已暂停") { if (quiet) fail(3,"Paused"); print(row,id+" · "+phase); return; }
         if (phase=="下载中")
             progress.update(row["done"].toLongLong(),row["total"].toLongLong(),row["speed"].toDouble());
@@ -339,7 +355,7 @@ static int updateDraft(const Map &model, QString engine, const QString &route, b
     const auto job = request({{"action","updateDraft"},{"model",Map{{"id",id}}},{"id",id},
                               {"choice",choice},{"metadata",DraftFiles::metadata(target)},{"base",base},{"proxy",route}});
     if (detached) print(job,id+" · DFlash2");
-    else watch(id,false,revision,true);
+    else watch(job,false,revision,true);
     return 0;
 }
 
@@ -408,7 +424,10 @@ static int maintenance(QString cmd,QStringList args,bool offline,const QString &
     for (auto v:report["rows"].toList()) {
         auto f=v.toMap();
         QString rel=f["path"].toString();
-        if ((!file.isEmpty() && rel!=file) || (!f["repairable"].toBool() && source.isEmpty())) continue;
+        if (!file.isEmpty() && rel!=file) continue;
+        if (f["state"]=="busy" || f["state"]=="conflict")
+            fail(3,ModelHealth::label(f["state"].toString(),chinese)+" · "+rel);
+        if (!f["repairable"].toBool() && source.isEmpty()) continue;
         if (f["role"]!="weight" && f["role"]!="vision") continue;
         paths<<rel;
         bytes+=f["size"].toLongLong();
@@ -427,7 +446,7 @@ static int maintenance(QString cmd,QStringList args,bool offline,const QString &
     ensureDaemon();
     auto job=request({{"action","repair"},{"id",id},{"model",Map{{"id",id}}},{"paths",paths},{"proxy",route}});
     if (detached) print(job,id);
-    else watch(id);
+    else watch(job,false,{},false,paths);
     return 0;
 }
 
@@ -453,7 +472,9 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
     if (!only.isEmpty()) selectedNames<< (only.startsWith(repo+"/") ? only.section('/',2):only);
     const auto plan=ModelHealth::selectFiles(local,fullPlan,selectedNames);
     if (plan.isEmpty()) fail(4,tr("No matching changed file","没有匹配的更新文件"));
-    if (selectedNames.isEmpty()) selectedNames=plan.value("names").toStringList();
+    selectedNames=plan.value("names").toStringList();
+    const auto obstacle=ModelHealth::updateBlock(plan,chinese);
+    if (apply && !obstacle.isEmpty()) fail(3,obstacle);
     const auto updated = plan.value("model").toMap();
     const auto names = plan.value("names").toStringList();
     const auto bytes = plan.value("size").toLongLong();
@@ -461,6 +482,7 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
     Map result{{"id",id},{"repo",repo},{"current",local.value("revision")},{"revision",revision},
                {"available",!names.isEmpty()},{"changedFiles",names},{"bytes",bytes},{"route",route},
                {"offline",offline},{"dryRun",dry}};
+    if (!obstacle.isEmpty()) result["blockedReason"]=obstacle;
     const auto where = addLocation(result,local);
     QStringList lines{id+" · "+repo+" · "+local.value("quant").toString()};
     if (offline) lines << tr("Using cached metadata","依据离线缓存检查");
@@ -472,7 +494,8 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
         lines << tr("%1 file(s) to update","有 %1 个文件可更新").arg(names.size())
                  +" · "+QLocale::c().formattedDataSize(bytes)+" · "+route;
         lines << names;
-        if (!apply) lines << "modelisle update "+id+(route=="direct" ? " --direct" : "");
+        if (!obstacle.isEmpty()) lines<<obstacle;
+        else if (!apply) lines << "modelisle update "+id+(route=="direct" ? " --direct" : "");
     }
     const auto text = lines.join('\n') + where;
     if (!apply || dry || names.isEmpty()) {
@@ -484,7 +507,7 @@ static int updateModel(QStringList args, bool apply, bool offline, const QString
     Map selected{{"id",id},{"repo",repo},{"revision",revision},{"files",fullPlan.value("model").toMap().value("files")},{"selectedUpdates",selectedNames}};
     auto queued = request({{"action","update"},{"id",id},{"model",selected},{"proxy",route},{"base",plan.value("base")}});
     if (detached) print(queued,id);
-    else watch(id,false,revision);
+    else watch(queued,false,revision);
     return 0;
 }
 
@@ -596,7 +619,7 @@ static int draftCommand(QStringList args,bool offline,const QString &route) {
     ensureDaemon();
     const auto job=request(req);
     if (detached) print(job,id+" · DFlash2");
-    else watch(id,false,row["revision"].toString(),true);
+    else watch(job,false,row["revision"].toString(),true);
     return 0;
 }
 
@@ -641,6 +664,8 @@ static int executeCatalog(QStringList args, Deployment *deploy = nullptr) {
     const bool yes = pulling && args.removeAll("--yes");
     const bool detached = pulling && args.removeAll("-d");
     auto quant = take(args,"--quant"), wanted = take(args,"--id");
+    const auto projection = pulling ? take(args,"--projector") : QString();
+    if (!projection.isEmpty() && wanted.isEmpty()) fail(2,"--projector requires --id");
     if (args.size()!=1 || !safeRepo(args[0])) fail(2,"Specify author/repository");
     if (offline && pulling && !dry) fail(5,"Offline mode forbids downloading");
     const auto repo = args.first();
@@ -656,6 +681,11 @@ static int executeCatalog(QStringList args, Deployment *deploy = nullptr) {
         auto row = summary(m);
         row["installed"] = local.contains(idOf(m));
         row["weight"] = m["files"].toList().value(0).toMap()["path"];
+        QStringList candidates;
+        for (const auto &v:m.value("projectors").toList())
+            candidates<<v.toMap().value("path").toString().section('/',2);
+        if (!candidates.isEmpty()) row["projectors"]=candidates;
+        if (m.value("confirmProjector").toBool()) row["confirmProjector"]=true;
         rows << row;
         filtered << m;
     }
@@ -665,10 +695,41 @@ static int executeCatalog(QStringList args, Deployment *deploy = nullptr) {
     }
     if (filtered.isEmpty()) fail(4,tr("No complete, verifiable weights","没有匹配且可校验的完整权重"));
     if (!quant.isEmpty() && filtered.size()>1) fail(3,tr("Multiple editions. Use --id","同量化有多个版本，请指定 --id"));
+    if (!projection.isEmpty()) {
+        auto m=filtered.first().toMap();
+        List explicitFiles;
+        for (const auto &v:m.value("projectors").toList())
+            if (v.toMap().value("path").toString().section('/',2)==projection) explicitFiles<<v;
+        if (explicitFiles.size()!=1) fail(4,tr("Unknown projector for this edition","该版本没有此视觉投影"));
+        m.remove("confirmProjector");
+        m["projectors"]=explicitFiles;
+        filtered[0]=m;
+    }
     auto match = Match::language(Match::deviceFor({}),filtered);
-    if (!match["ok"].toBool()) fail(3,match.value("reason").toString());
+    // An explicitly identified package can be stored for another machine.
+    // The memory check for actually starting it remains in the daemon.
+    if (!match.value("ok").toBool() && pulling && !wanted.isEmpty() && filtered.size()==1 && !deploy &&
+        Match::selectableLanguage(filtered.first().toMap()) && !isXiaomiOcr(filtered.first().toMap())) {
+        const auto m=filtered.first().toMap();
+        match["ok"]=true;
+        match["reason"]=tr("Manual download only. ","手动选择下载。")+match.value("reason").toString();
+        match["index"]=0;
+        match["label"]=(m.value("quant").toString()+" "+m.value("editionLabel").toString()).trimmed();
+        match["vision"]=false;
+        match["manual"]=true;
+    } else if (!match["ok"].toBool()) fail(3,match.value("reason").toString());
     auto selected = filtered[match["index"].toInt()].toMap();
     const auto id = idOf(selected);
+    if (!projection.isEmpty()) {
+        const bool manuallyAdded=!match.value("vision").toBool();
+        match["vision"]=true;
+        match["projector"]=0;
+        if (manuallyAdded)
+            match["reason"]=tr("Explicit projector. Check memory before starting.","已指定视觉投影，请在启动前检查内存。");
+    } else if (selected.value("confirmProjector").toBool()) {
+        match["confirmProjector"]=true;
+        match["projectors"]=selected.value("projectors");
+    }
     List files;
     qint64 total = 0;
     for (auto &part : selected["files"].toList())
@@ -708,7 +769,7 @@ static int executeCatalog(QStringList args, Deployment *deploy = nullptr) {
     ensureDaemon();
     auto result = request({{"action","pull"},{"model",selected},{"proxy",route}});
     if (detached) print(result,id);
-    else watch(id);
+    else watch(result);
     return 0;
 }
 
@@ -781,8 +842,8 @@ QString prepareRun(const QString &input, const QString &engine, QStringList opti
     } else if (pull && !yes) confirm(plan);
     if (pull) {
         ensureDaemon();
-        request({{"action","pull"},{"model",deploy.model},{"proxy",deploy.route}});
-        watch(model,true);
+        const auto job=request({{"action","pull"},{"model",deploy.model},{"proxy",deploy.route}});
+        watch(job,true);
     }
     return model;
 }

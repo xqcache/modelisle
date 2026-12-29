@@ -1,4 +1,7 @@
 #include "ModelHealth.h"
+#include "core/ComponentScope.h"
+#include "core/Language.h"
+#include "Match.h"
 #include "Library.h"
 #include "DraftFiles.h"
 #include "Removal.h"
@@ -16,6 +19,7 @@ QString filePath(const Map &f) { return f.value("path").toString(); }
 QString root() { return settings().value("models").toString(); }
 using ModelRemoval::restricted;
 QString initial(const Map &m) {
+    if (m.contains("sharedShard")) return idOf(m);
     for (auto f : m.value("files").toList())
         if (f.toMap().value("role") == "weight")
             return filePath(f.toMap());
@@ -119,6 +123,32 @@ static Map downloadMetadata(const Map &model) {
             {"gguf",Map{{"context_length",model.value("contextLimit")}}},
             {"cardData",Map{{"base_model",model.value("baseModels")}}}};
 }
+// Adding a projector must not replace the identity, hash or revision of
+// any weight. The projector may come from a later repository revision.
+static Map withVision(Map local,const Map &remote,const Map &projector) {
+    if (idOf(local)!=idOf(remote) || local.value("repo")!=remote.value("repo") ||
+        projector.value("role")!="vision" || local.value("image").toBool()) return {};
+    QMap<QString,Map> weights;
+    for (const auto &v:remote.value("files").toList()) {
+        const auto f=v.toMap();
+        if (f.value("role")=="weight") weights.insert(filePath(f),f);
+    }
+    auto files=local.value("files").toList();
+    if (files.isEmpty() || files.size()!=weights.size()) return {};
+    for (auto &v:files) {
+        auto f=v.toMap();
+        if (f.value("role")!="weight" || !same(f,weights.take(filePath(f)))) return {};
+        if (!f.contains("revision") && local.value("revision")!=remote.value("revision"))
+            f["revision"]=local.value("revision");
+        v=f;
+    }
+    files<<projector;
+    local["files"]=files;
+    local["image"]=true;
+    local["revision"]=remote.value("revision");
+    return local;
+}
+
 static QString fingerprint(const Map &model) {
     return digest(QString::fromUtf8(QJsonDocument::fromVariant(model).toJson(QJsonDocument::Compact)));
 }
@@ -150,7 +180,9 @@ void Library::saveDownloads() {
     for (auto v : transfer.tasks()) {
         const auto &model = v.value<Transfer *>()->job;
         if (!model.value("componentOnly").toBool() && !idOf(model).startsWith("hf-") && find(idOf(model)).isEmpty()) continue;
-        pending << downloadRecord(model);
+        auto record = downloadRecord(model);
+        record["operationId"] = v.value<Transfer *>()->operationId;
+        pending << record;
     }
     if (!write("config/downloads.json", {{"pending",pending}}))
         emit message("未能保存下载清单，重启后请重新选择相同版本续传");
@@ -158,7 +190,11 @@ void Library::saveDownloads() {
 void Library::restoreDownloads() {
     restoring = true;
     const auto pending = read("config/downloads.json").value("pending").toList();
-    for (const auto &entry : pending) enqueueRecord(entry.toMap());
+    for (const auto &entry : pending) {
+        restoringId = entry.toMap().value("operationId").toString();
+        enqueueRecord(entry.toMap());
+    }
+    restoringId.clear();
     restoring = false;
 }
 
@@ -183,23 +219,18 @@ bool Library::enqueueRecord(const Map &record) {
         startDraft(pkg,installed,route);
         return transfer.contains(key);
     }
-    const auto parsed = parse(record.value("model").toMap());
+    const auto parsed = ComponentScope::selectedVariants(record.value("model").toMap());
     if (parsed.size()!=1) return false;
     auto model = parsed.first().toMap();
     const bool addingVision = !installed.isEmpty() && !installed.value("image").toBool() && model.value("image").toBool();
     if (!installed.isEmpty() && !addingVision) {
         const auto plan = ModelHealth::selectFiles(installed,modelUpdate(installed,parsed),record.value("selectedUpdates").toStringList());
-        if (plan.value("names").toStringList().isEmpty()) return false;
+        if (!ModelHealth::confirmed(plan,record.value("selectedUpdates").toStringList())) return false;
         model = plan.value("model").toMap();
     } else if (idOf(model)!=key) return false;
     if (addingVision) {
-        if (model.value("repo")!=installed.value("repo")) return false;
-        auto update = installed;
-        update["image"] = true;
-        update["files"] = model.value("files");
-        update["revision"] = model.value("revision");
-        update["bytes"] = model.value("bytes");
-        model = update;
+        model=withVision(installed,model,model.value("files").toList().last().toMap());
+        if (model.isEmpty()) return false;
     }
     model["downloadProxyOverride"] = route;
     model.remove("projectors");
@@ -387,11 +418,12 @@ void Library::refreshVariants() {
                 const auto saved = shards.value(path);
                 matches &= same(f, saved);
                 const QFileInfo file(dir + "/" + path);
-                complete &= file.isFile() && file.size() == saved.value("size").toLongLong();
+                complete &= file.isFile() && file.size() == saved.value("size").toLongLong()
+                            && ModelHealth::ok(ModelHealth::inspect(saved,false).value("state").toString());
             }
             if (matches && complete) {
                 m["installed"] = true;
-                m["canAddVision"] = !vision && m.value("image").toBool() && idOf(m) == idOf(model)
+                m["canAddVision"] = !vision && !m.value("projectors").toList().isEmpty() && idOf(m) == idOf(model)
                                     && !model.value("managedExternally").toBool();
             } else {
                 m["localStatus"] = !complete ? "分片不完整" : "本地版本不同";
@@ -449,7 +481,13 @@ void Library::check(QString id) {
     });
 }
 Map Library::health(QString id,QString engine,Map options) const {
-    return ModelHealth::report(find(id),engine,false,options);
+    auto result=ModelHealth::report(find(id),engine,false,options);
+    if (!result.isEmpty()) {
+        const auto device=Match::deviceFor();
+        result["ramBytes"]=device.ram*1073741824.;
+        result["budgetBytes"]=device.budget()*1073741824.;
+    }
+    return result;
 }
 List Library::bindings(QString id) const {return ModelHealth::bindingsFor(find(id));}
 void Library::verify(QString id,QString engine) {
@@ -493,7 +531,7 @@ bool Library::repair(QString id,QStringList paths,QString route) {
         auto f=v.toMap();
         auto rel=filePath(f);
         if (!paths.contains(rel)) continue;
-        if (!allowed.contains(rel) || registered(rel,id)) {
+        if (!allowed.contains(rel) || !ModelHealth::writeBlock(items,f,id).isEmpty()) {
             emit message("文件已变化或被共享，请重新检查");
             return false;
         }
@@ -506,9 +544,15 @@ bool Library::repair(QString id,QStringList paths,QString route) {
     enqueue(m,files);
     return delegated || transfer.contains(id);
 }
-void Library::updateFiles(QString id,QStringList names,QString route) {
+Map Library::updateSelection(QString id,QStringList names) {
     const auto plan=ModelHealth::selectFiles(find(id),updates.value(id).toMap(),names);
-    if (plan.isEmpty() || find(id).isEmpty()) return;
+    const auto reason=ModelHealth::updateBlock(plan,Language::chinese(settings().value("language").toString()));
+    if (!reason.isEmpty()) { emit message(reason); return {}; }
+    return plan;
+}
+void Library::updateFiles(QString id,QStringList names,QString route) {
+    const auto plan=updateSelection(id,names);
+    if (!ModelHealth::confirmed(plan,names) || find(id).isEmpty()) return;
     auto m=plan.value("model").toMap();
     m["downloadProxyOverride"]=route;
     prepare(m);
@@ -556,7 +600,7 @@ void Library::remove(QString id) {
 // Reparse the file list at the IPC boundary. Never accept arbitrary URLs,
 // paths, or a client-supplied destination for an installation.
 bool Library::enqueueVerified(const Map &selected, const QVariant &proxy) {
-    const auto rows = parse(downloadMetadata(selected));
+    const auto rows = ComponentScope::selectedVariants(downloadMetadata(selected));
     if (rows.size() != 1) return false;
     auto model = rows.first().toMap();
     const auto id = idOf(model);
@@ -578,14 +622,10 @@ bool Library::enqueueUpdate(const Map &selected, const QString &base, const QVar
     const auto route = DownloadRoute::resolve(proxy);
     if (local.isEmpty() || transfer.contains(id) || route.isEmpty()) return false;
     // Rebuild trusted paths and URLs. Preserve local identity, settings and components.
-    const auto plan = ModelHealth::selectFiles(local,modelUpdate(local,parse(downloadMetadata(selected))),selected.value("selectedUpdates").toStringList());
-    if (plan.value("base")!=base || plan.value("names").toStringList().isEmpty()) return false;
+    const auto plan = ModelHealth::selectFiles(local,modelUpdate(local,ComponentScope::selectedVariants(downloadMetadata(selected))),selected.value("selectedUpdates").toStringList());
+    if (plan.value("base")!=base || !ModelHealth::confirmed(plan,selected.value("selectedUpdates").toStringList())) return false;
     auto updated = plan.value("model").toMap();
     updated["downloadProxyOverride"] = route;
-    if (!updated.contains("selectedUpdates") && !updated.value("draft").toString().isEmpty() && !draftReady(updated.value("draft").toString())) {
-        emit message("本地草稿模型不可用，请先检查已关联的组件");
-        return false;
-    }
     prepare(updated);
     return transfer.contains(id);
 }
@@ -595,15 +635,16 @@ void Library::install(int index, bool vision, int projector, bool draft, QString
         return;
     auto m = options.at(index).toMap();
     const auto choices = m.take("projectors").toList();
+    m.remove("confirmProjector");
     if (vision && (projector < 0 || projector >= choices.size()))
         return;
     auto local = find(idOf(m));
     if (m.value("installed").toBool() && m.value("canAddVision").toBool() && vision && !local.isEmpty()) {
-        auto parts = local.value("files").toList();
-        parts << choices.at(projector);
-        local["files"] = parts;
-        local["image"] = true;
-        local["revision"] = m.value("revision");
+        local=withVision(local,m,choices.at(projector).toMap());
+        if (local.isEmpty()) {
+            emit message("本地权重已变化，请先在本地模型中检查更新");
+            return;
+        }
         if (!route.isEmpty()) local["downloadProxyOverride"] = route;
         prepare(local, true);
         return;
@@ -630,11 +671,7 @@ void Library::install(int index, bool vision, int projector, bool draft, QString
     prepare(m);
 }
 void Library::update(QString id, QString route) {
-    if (updates.contains(id) && !find(id).isEmpty()) {
-        auto model = updates[id].toMap()["model"].toMap();
-        if (!route.isEmpty()) model["downloadProxyOverride"] = route;
-        prepare(model);
-    }
+    updateFiles(id,{},route);
 }
 void Library::prepare(Map m, bool visionOnly) {
     if (m.contains("downloadProxyOverride") && DownloadRoute::resolve(m["downloadProxyOverride"]).isEmpty()) {
@@ -653,27 +690,32 @@ void Library::prepare(Map m, bool visionOnly) {
             emit message("目标路径无效");
             return;
         }
-        if (m.contains("selectedUpdates") && !m.value("selectedUpdates").toStringList().contains(rel.section('/',2))) continue;
-        if (QFileInfo::exists(root() + "/" + rel)) {
-            bool match = false;
-            for (auto reg : items)
-                for (auto e : reg.toMap()["files"].toList())
-                    if (filePath(e.toMap()) == rel && same(f, e.toMap()) &&
-                        QFileInfo(root() + "/" + rel).size() == f["size"].toLongLong())
-                        match = true;
-            if (match)
-                continue;
-            if (!registered(rel) || registered(rel, idOf(m))) {
-                emit message("存在未登记或被共享的同名文件，已停止");
+        if (m.contains("selectedUpdates") && !m.value("selectedUpdates").toStringList().contains(rel.section('/',2))) {
+            if (f.value("role")=="weight" && !ModelHealth::ok(ModelHealth::inspect(f,false).value("state").toString())) {
+                emit message("本地权重已变化，请先在本地模型中检查更新");
                 return;
             }
+            continue;
+        }
+        const bool exists=QFileInfo::exists(root()+"/"+rel);
+        bool match=false;
+        for (const auto &reg:items)
+            for (const auto &e:reg.toMap().value("files").toList())
+                if (filePath(e.toMap())==rel && same(f,e.toMap())) match=true;
+        const auto reason=ModelHealth::writeBlock(items,f,idOf(m));
+        if (reason!="conflict" && exists && match && ModelHealth::ok(ModelHealth::inspect(f,false).value("state").toString()))
+            continue;
+        if (!reason.isEmpty() || (exists && !registered(rel))) {
+            emit message((reason.isEmpty() ? QString("存在未登记的同名文件") :
+                          ModelHealth::label(reason,Language::chinese(settings().value("language").toString())))+" · "+rel);
+            return;
         }
         if (visionOnly && f.value("role") != "vision") {
             emit message("本地权重已变化，请先在本地模型中检查更新");
             refreshVariants();
             return;
         }
-        f["url"] = mirror + m["repo"].toString() + "/resolve/" + m["revision"].toString() + "/" +
+        f["url"] = mirror + m["repo"].toString() + "/resolve/" + f.value("revision",m["revision"]).toString() + "/" +
                    rel.section('/', 2);
         files << f;
     }
@@ -749,7 +791,7 @@ void Library::enqueue(Map model, List files) {
         return;
     }
     if (!transfer.busy()) {
-        transfer.begin(model, files, restoring);
+        transfer.begin(model, files, restoring, restoringId);
         return;
     }
     auto *task = new Transfer(&transfer);
@@ -763,7 +805,8 @@ void Library::enqueue(Map model, List files) {
         }
         emit transfer.tasksChanged();
     });
-    task->begin(model, files, restoring);
+    connect(task, &Transfer::settled, &transfer, &Transfer::settled);
+    task->begin(model, files, restoring, restoringId);
 }
 void Library::commit(Transfer &task, Map m, List staged, int retries) {
     m.remove("downloadProxyOverride");
@@ -808,6 +851,37 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
         next.removeAll(old);
     next << m;
     const auto dir = root();
+    // Recheck unstaged weights before creating backup hard links changes
+    // their filesystem stamps. A concurrent removal must abort publication.
+    if (!standalone && !repairing) {
+        QSet<QString> replacing;
+        for (const auto &v:staged) replacing.insert(filePath(v.toMap()));
+        for (const auto &v:m.value("files").toList()) {
+            const auto f=v.toMap();
+            if (f.value("role")!="weight" || replacing.contains(filePath(f))) continue;
+            if (!ModelHealth::ok(ModelHealth::inspect(f,false).value("state").toString()) ||
+                ModelHealth::writeBlock(items,f,id)=="conflict") {
+                task.complete(false,"本地权重已变化，请先在本地模型中检查更新");
+                return;
+            }
+        }
+    }
+    if (!standalone && m.contains("sharedShard")) {
+        QStringList parts;
+        for (const auto &v:m.value("files").toList()) {
+            const auto f=v.toMap();
+            if (f.value("role")!="weight") continue;
+            auto name=dir+"/"+filePath(f);
+            if (!under(dir,filePath(f))) {task.complete(false,"目标路径无效");return;}
+            for (const auto &s:staged)
+                if (filePath(s.toMap())==filePath(f)) name=s.toMap().value("tmp").toString();
+            parts<<name;
+        }
+        if (parts.size()!=2 || !GgufSplit::compatible(parts.first(),parts.last())) {
+            task.complete(false,"GGUF 分片不匹配");
+            return;
+        }
+    }
     ModelBackup previous;
     if (!repairing && !old.isEmpty() && !staged.isEmpty() && !previous.prepare(old, dir)) {
         task.complete(false, "无法备份上一版，请检查原文件和备份目录是否完整并支持同盘硬链接");
@@ -835,9 +909,14 @@ void Library::commit(Transfer &task, Map m, List staged, int retries) {
             rollback();
             return;
         }
+        const auto reason=ModelHealth::writeBlock(items,f,id);
+        if (!reason.isEmpty()) {
+            rollback(ModelHealth::label(reason,Language::chinese(settings().value("language").toString()))+" · "+rel);
+            return;
+        }
         if (QFileInfo::exists(dest)) {
             QString b = dest + ".bak-" + QUuid::createUuid().toString(QUuid::Id128);
-            if (!registered(rel) || registered(rel, id) || !QFile::rename(dest, b)) {
+            if (!registered(rel) || !QFile::rename(dest, b)) {
                 rollback();
                 return;
             }

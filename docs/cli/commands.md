@@ -43,10 +43,12 @@ macOS 桌面包内的命令在 `/Applications/ModelIsle.app/Contents/Helpers/mod
 | 2 实例 | 查看端口、上下文、进程常驻内存与速度。C 对话，L 查看日志，F 筛选日志，X 停止实例 |
 | 3 下载 | 查看进度、速度、路由和剩余时间。P 暂停或继续，X 取消 |
 | 4 生图 | 查看队列和当前后台最近完成的任务、分辨率及耗时。P 将等待任务排到下一张，X 取消 |
-| 5 发现 | 按 / 输入关键词，回车搜索。I 切换语言模型与图片生成。选中仓库后回车查看版本，A 选择推荐项，V 循环切换，D 核对下载计划。长清单用 PgUp / PgDn 浏览 |
+| 5 发现 | 按 / 输入关键词，回车搜索。I 切换语言模型与图片生成。选中仓库后回车查看版本，A 选择推荐项，V 循环切换，D 核对下载计划。语言版本用 P 轮换视觉投影，生图版本用 C 在主模型和组件间切换。长清单用 PgUp / PgDn 浏览 |
 | 6 工具 | U 检查当前平台的工具。回车查看或确认安装、更新，B 回退。外部管理的工具不会被替换 |
 | 7 会话 | 预览最近的本地会话。回车在匹配的就绪实例上继续文字对话。X 删除选中会话，Z 清空整个工作区内的会话，包含列表外的历史。两者都需要确认 |
 | 8 设置 | 回车修改选项。模型路由沿用工作区配置，面板的工具路由、主题、边框和刷新间隔保存在 `config/tui.json`。工作目录只读，可在启动前设置 `MODELISLE_HOME` |
+
+在下载确认框里按 `P` 可为本次任务指定 `system`、`direct`、`http://主机:端口` 或 `socks5://主机:端口`。按 `Enter` 保存到待确认的计划，再按 `Enter` 才提交。按 `Esc` 可退回。地址不能包含凭据。单独选择文本编码器或 VAE 时，只下载所选组件。
 
 默认每 2 秒刷新，也可选择 5 秒或手动刷新。浏览本地模型不会启动后台。查看图片版本、检查工具等操作可能启动后台并获取元数据，只有确认下载后才传输权重。图片功能需要带图像支持的后台。图片下载支持单文件权重和自动匹配的完整目录，复杂分片或未知依赖请在桌面端核对。不同类型的安装操作可能需要等待工作区写锁释放。
 
@@ -76,6 +78,8 @@ modelisle search demo --json
 
 `run` 默认逐字输出，使用 `--table` 或 `--json` 时会等本次回答完成后一起输出。
 
+单次 `run --json` 成功时包含 `complete: true` 和 `finishReason: "stop"`。输出达到限制、服务报错或连接提前结束时退出码非零，错误对象包含 `complete: false`、`finishReason` 和已经收到的 `partial`。失败回复不写入会话历史。
+
 ## 已接入的命令
 
 | 用途 | 命令 |
@@ -86,7 +90,7 @@ modelisle search demo --json
 | 本地模型 | `list`、`inspect MODEL`、`rm MODEL [--dry-run] [--yes]` |
 | 模型别名 | `alias set ID NAME`、`alias reset ID` |
 | 发现与选择 | `search TEXT [--author NAME] [--size 4B]`、`versions REPO`、`match REPO [--quant Q] [--id ID]` |
-| 下载 | `pull REPO [--quant Q] [--id ID] [--direct或--proxy] [--dry-run或--yes] [-d]` |
+| 下载 | `pull REPO [--quant Q] [--id ID [--projector FILE]] [--direct或--proxy] [--dry-run或--yes] [-d]` |
 | 任务 | `downloads`、`download status ID`（另有 pause、resume、retry、cancel） |
 | 工具 | `engine list`、`engine check ID`、`engine check --all`、`engine install ID`、`engine update ID`、`engine rollback ID` |
 | 对话 | `run MODEL [PROMPT] [--ctx 4K] [--offline] [--temporary]`、`chat list`、`chat show ID`、`chat rm ID`、`chat clear` |
@@ -97,6 +101,8 @@ modelisle search demo --json
 REPO 表示作者/仓库。MODEL 优先使用本地模型 ID，也可输入唯一别名、仓库或 GGUF 文件路径。使用 `run MODEL --dry-run` 可先查看模型文件、上下文与是否需要安装引擎，不启动服务或下载权重。首次 `run` 可通过关键词检索并在确认后部署，支持 `--quant`、`--direct`、`--proxy`、`--yes`。离线运行请用 `run --offline`，缺少模型或引擎时直接返回。元数据命令可用 `--offline` 只读缓存。工具安装、更新和回退在自动化时需要明确传入 `--yes`。建议先运行 `engine check` 和 `pull --dry-run` 查看来源、文件和路由。
 
 交互模式支持 `/clear` 和 `/exit`。完成的问答写入当前工作目录的 `data/studio.db`。使用 `--temporary` 关闭保存。单次提问、管道与 JSON 输出不记入聊天历史。历史列表展示最近 100 条会话。所有命令可加 `--json`。工作空间与单次代理见[配置](configuration.md)。详见[退出码](design.md)和[示例](examples.md)。
+
+用 `modelisle versions REPO --json` 查看具体版本、精确 ID 和 `projectors` 候选路径。量化名相同时用 `--id` 区分。同一仓库中无法判定视觉投影归属时会返回 `confirmProjector`，此时可以用 `modelisle pull REPO --id ID --projector FILE --dry-run` 核对所选文件。`FILE` 必须是该版本列出的仓库内相对路径。
 
 ## 管理和更新本地模型
 
@@ -120,6 +126,7 @@ modelisle update ID --direct
 - `verify` 按启动配置检查权重、视觉投影、草稿模型及工具。加 `--sha256` 读取文件进行校验，文件变化后原结果失效。必需项异常时返回 4，`--json` 的报告仍写入标准输出。
 - `repair` 按已登记的版本、文件大小和哈希修复异常权重或视觉投影。`FILE` 是仓库内的文件路径。加 `--from` 校验本地副本，匹配后才替换。TUI 模型页按 `F` 查看文件，`V` 校验，`R` 修复，`U` 检查更新，`Enter` 更新所选文件，`A` 更新全部有变化的模型文件。
 - `check` 刷新仓库元数据，对比本地清单和上游的 SHA-256、文件大小。只改说明或新增其他量化不会提示更新。此检查不会重新计算本地大文件的哈希。
+- 选择一个权重分片更新时，同组其他有变化的分片会一起列出。确认前请核对文件名和合计大小。哈希和大小未变的分片可以复用，视觉投影可独立更新。共享文件只在所有引用的期望内容一致且文件未被占用时允许修复。
 - `update` 会重新检查，列出改动的文件和下载大小，确认后只下载变化的部分。`--dry-run` 仅预览，脚本中用 `--yes` 明确确认。`check --offline` 和 `update --offline --dry-run` 只看缓存，可能滞后。
 - 支持有可验证仓库来源的本地 GGUF 模型。保留原来的模型 ID、量化、已选视觉投影、别名和配置。上游文件改名或分片布局不匹配时会停止，请用 `modelisle versions 作者/仓库` 核对。更新前先停止使用该模型的实例。也可在桌面「本地模型」中检查更新并选择「更新分片」。
 - 下载文件通过校验后才会切换，上一版保存在工作空间的 `run/backups/models/ID`。备份只包含本地仍存在的文件，需要文件系统支持同盘硬链接。
@@ -138,7 +145,7 @@ modelisle studiofile import ./bundle --dry-run
 modelisle studiofile import ./bundle --yes
 ```
 
-可用 `--alias NAME` 替代 ID，或用 `作者/仓库 --quant Q8_0` 筛选本地版本。多项匹配时需选择具体 ID，脚本返回退出码 3。清单锁定仓库、修订号、具体文件、角色、大小和 SHA-256，包含已关联的视觉投影与 Splash 草稿文件。当前 Studiofile 不打包独立 GGUF 草稿文件。所有步骤均可断网执行。
+可用 `--alias NAME` 替代 ID，或用 `作者/仓库 --quant Q8_0` 筛选本地版本。多项匹配时需选择具体 ID，脚本返回退出码 3。清单锁定仓库、修订号、具体文件、角色、大小和 SHA-256，包含已关联的视觉投影、Splash 草稿和 llama.cpp 独立 GGUF 草稿。包含逐文件修订号或独立 GGUF 草稿时导出 `modelisle/v2`，其他清单仍使用 `modelisle/v1`。同组权重须来自同一修订号，独立投影可锁定在原版本。所有步骤均可断网执行。
 
 只导入可信来源的离线包。校验可以发现文件与清单不一致，无法证明清单的发布者身份。导入会重新生成本地登记信息，复用相同文件，拒绝覆盖冲突文件和已有模型。离线包不含推理工具、机器配置、别名、凭据或会话。生图配置和缺少来源信息的手动导入模型暂不支持。
 
@@ -201,6 +208,8 @@ modelisle update --alias my-model --draft --direct -d
 - 检查只获取版本和文件清单，不下载权重或安装包。`--all` 不能与单个 ID、别名或更新操作合用。加 `--json` 时，`items` 中的 `status` 为 `current`、`update`、`unknown` 或 `error`。部分检查失败仍会输出全部结果，并返回退出码 1。
 
 ## 下载进度与安装路径
+
+模型下载和修复有各自的 `operationId`。同一模型重试后，原命令仍跟踪原任务。后台在当前进程内保留最近 128 条结束记录。生图权重暂停或失败会释放工作区写锁，重启后台后任务保持暂停，手动续传会重新检查文件和下载清单。
 
 执行 `engine install`、`engine update` 或前台 `pull` 时，终端会在同一行刷新下载进度。已知总大小时显示进度条和百分比，采样到速度后显示速率和预计剩余时间。总大小未知时只显示已下载量和可用的速率。下载完成后仍需等待校验和安装。
 

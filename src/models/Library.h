@@ -70,6 +70,7 @@ class Library : public QObject {
     Q_INVOKABLE QVariantList bindings(QString id) const;
     Q_INVOKABLE void locate(QString id,QString relative,QUrl file);
     Q_INVOKABLE bool repair(QString id,QStringList paths,QString route);
+    Q_INVOKABLE QVariantMap updateSelection(QString id,QStringList names);
     Q_INVOKABLE void updateFiles(QString id,QStringList names,QString route);
     bool enqueueDraftUpdate(const QString &id, const QVariantMap &metadata, const QString &base, const QVariant &proxy, const QVariantMap &choice = {});
     bool enqueueUpdate(const QVariantMap &selected, const QString &base, const QVariant &proxy);
@@ -121,6 +122,7 @@ class Library : public QObject {
     bool handingOff = false;
     const bool delegated;
     bool restoring = false;
+    QString restoringId;
     void saveDownloads();
     void restoreDownloads();
     void refreshVariants();

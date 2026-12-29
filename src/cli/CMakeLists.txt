@@ -29,6 +29,10 @@ if(BUILD_TESTING)
     set_tests_properties(model_routes PROPERTIES TIMEOUT 35)
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        if(UNIX)
+            add_test(NAME splash_shards COMMAND "${Python3_EXECUTABLE}" -IB
+                "${PROJECT_SOURCE_DIR}/tests/splash_shards.py")
+        endif()
         add_test(NAME draft_sources COMMAND "${Python3_EXECUTABLE}" -IB
             "${PROJECT_SOURCE_DIR}/tests/draft_sources.py" "$<TARGET_FILE:modelisle>")
         add_test(NAME studiofile_smoke COMMAND "${Python3_EXECUTABLE}" -IB

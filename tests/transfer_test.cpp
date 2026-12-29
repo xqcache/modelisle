@@ -1,4 +1,6 @@
 #include "models/Library.h"
+#include "models/ModelHealth.h"
+#include "daemon/LaunchMemory.h"
 #include "models/DraftFiles.h"
 #include "engine/Registry.h"
 #include <QtTest>
@@ -6,6 +8,139 @@ using namespace Data;
 class DownloadTest : public QObject {
     Q_OBJECT
   private slots:
+    void atomicUpdates() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        qputenv("LLM_STUDIO_HOME",tmp.path().toUtf8());
+        for (auto sub:{"models/demo/weights","config/profiles","run/studio-windows","cache/downloads"})
+            QVERIFY(QDir().mkpath(path(sub)));
+        QVERIFY(write("config/settings.json",{{"models",path("models")}}));
+        const QString rev1(40,'a'),rev2(40,'b'),repo="demo/weights";
+        auto component=[&](QString name,QString role,QString data) {
+            return Map{{"role",role},{"path",repo+"/"+name},{"size",4},{"sha256",digest(data)}};
+        };
+        const auto one=component("a.gguf","weight","aaaa");
+        const auto two=component("b.gguf","weight","bbbb");
+        const auto vis=component("mmproj.gguf","vision","vvvv");
+        Map old{{"repo",repo},{"id","sample"},{"revision",rev1},{"parts",2},{"files",List{one,two,vis}}};
+        auto newer=old;
+        newer["revision"]=rev2;
+        newer["files"]=List{component("a.gguf","weight","1111"),component("b.gguf","weight","2222"),
+                            component("mmproj.gguf","vision","3333")};
+        auto plan=modelUpdate(old,{newer});
+        const auto group=ModelHealth::selectFiles(old,plan,{"a.gguf"});
+        QCOMPARE(group.value("names").toStringList(),QStringList({"a.gguf","b.gguf"}));
+        QCOMPARE(group.value("size").toLongLong(),8);
+        QVERIFY(!ModelHealth::confirmed(group,{"a.gguf"}));
+        QVERIFY(ModelHealth::confirmed(group,{"b.gguf","a.gguf"}));
+        const auto weightModel=group.value("model").toMap();
+        QCOMPARE(weightModel.value("files").toList().last().toMap()["revision"].toString(),rev1);
+        const auto onlyVision=ModelHealth::selectFiles(old,plan,{"mmproj.gguf"});
+        QCOMPARE(onlyVision.value("size").toLongLong(),4);
+        for (int i=0;i<2;++i) QCOMPARE(onlyVision["model"].toMap()["files"].toList()[i].toMap()["revision"].toString(),rev1);
+        QVERIFY(ModelHealth::selectFiles(old,plan,{"no.gguf"}).isEmpty());
+        QVERIFY(ModelHealth::selectFiles(old,plan,{"a.gguf","a.gguf"}).isEmpty());
+        newer["files"]=List{component("a.gguf","weight","1111"),two,vis};
+        const auto all=ModelHealth::selectFiles(old,modelUpdate(old,{newer}),{});
+        QCOMPARE(all["model"].toMap()["selectedUpdates"].toStringList(),QStringList{"a.gguf"});
+        const auto single=ModelHealth::selectFiles(old,modelUpdate(old,{newer}),{"a.gguf"});
+        QCOMPARE(single["size"].toLongLong(),4);
+        QVERIFY(!single["model"].toMap()["files"].toList()[1].toMap().contains("revision"));
+        QVERIFY(write("config/models.json",{{"models",List{old}}}));
+        for (auto name:{"a","b","mmproj"}) {
+            QFile file(path("models/"+repo+"/"+name+".gguf"));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            QCOMPARE(file.write(QByteArray(4,name[0]=='m'?'v':name[0])),4);
+        }
+        Library lib;
+        auto files=weightModel["files"].toList();
+        files.removeLast();
+        for (int i=0;i<2;++i) {
+            auto f=files[i].toMap();
+            f["tmp"]=tmp.filePath(QString::number(i));
+            files[i]=f;
+        }
+        QFile staged(tmp.filePath("0"));
+        QVERIFY(staged.open(QIODevice::WriteOnly));
+        QCOMPARE(staged.write("1111"),4);
+        staged.close();
+        // Simulate a vanished second staged file after the first rename.
+        Transfer task;
+        lib.commit(task,weightModel,files,0);
+        QVERIFY(!task.status()["error"].toString().isEmpty());
+        QCOMPARE(sha(path("models/"+repo+"/a.gguf")),digest("aaaa"));
+        QCOMPARE(sha(path("models/"+repo+"/b.gguf")),digest("bbbb"));
+        QCOMPARE(sha(tmp.filePath("0")),digest("1111"));
+        QCOMPARE(ModelHealth::modelById("sample")["revision"].toString(),rev1);
+    }
+
+    void sharedRepairAndMemory() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        qputenv("LLM_STUDIO_HOME",tmp.path().toUtf8());
+        const QString folder="_shared/DFlash2/test";
+        for (auto sub:{"models/demo/repo","models/_shared/DFlash2/test","config/profiles","run/studio-windows","cache/downloads"})
+            QVERIFY(QDir().mkpath(path(sub)));
+        QVERIFY(write("config/settings.json",{{"models",path("models")}}));
+        const QString rel="demo/repo/shared.gguf";
+        const Map file{{"role","weight"},{"path",rel},{"size",4},{"sha256",digest("good")},
+                       {"revision",QString(40,'d')}};
+        Map a{{"id","one"},{"repo","demo/repo"},{"revision",QString(40,'a')},{"files",List{file}}},b=a;
+        b["id"]="two";
+        QVERIFY(write("config/models.json",{{"models",List{a,b}}}));
+        auto missing=ModelHealth::report(a,"llama");
+        QCOMPARE(missing["repair"].toStringList(),QStringList{rel});
+        auto conflict=file;
+        conflict["sha256"]=digest("diff");
+        QCOMPARE(ModelHealth::writeBlock({a,b},conflict,"one"),"conflict");
+        {
+            QLockFile lock(path("run/model-"+digest("two")+".lock"));
+            QVERIFY(lock.tryLock());
+            QVERIFY(ModelHealth::report(a,"llama")["repair"].toStringList().isEmpty());
+        }
+        auto put=[](QString path,QByteArray content) {
+            QFile out(path);
+            return out.open(QIODevice::WriteOnly) && out.write(content)==content.size();
+        };
+        QVERIFY(put(path("models/"+rel),"oops"));
+        QCOMPARE(ModelHealth::inspect(file,true)["state"].toString(),"hash");
+        QCOMPARE(ModelHealth::report(a,"llama")["repair"].toStringList(),QStringList{rel});
+        Library lib;
+        lib.restoring=true; // schedule paused, never contacts a host
+        QVERIFY(lib.repair("one",{rel},"direct"));
+        QCOMPARE(lib.transfer.parts.size(),1);
+        QVERIFY(lib.transfer.parts.first().toMap().value("url").toString().endsWith(
+            "/resolve/"+QString(40,'d')+"/shared.gguf"));
+        lib.transfer.cancel();
+        auto third=a;
+        third["id"]="third";
+        lib.prepare(third);
+        QCOMPARE(lib.transfer.parts.size(),1);
+        lib.transfer.cancel();
+        auto ready=file;
+        ready["tmp"]=tmp.filePath("checked");
+        QVERIFY(put(ready["tmp"].toString(),"good"));
+        Transfer task;
+        a["repairPaths"]=QStringList{rel};
+        lib.commit(task,a,{ready},0);
+        QVERIFY(task.status()["error"].toString().isEmpty());
+        QCOMPARE(ModelHealth::inspect(file,true)["state"].toString(),"verified");
+        QCOMPARE(ModelHealth::report(b,"llama")["repair"].toStringList().size(),0);
+        QVERIFY(put(path("models/"+folder+"/config.json"),"{}"));
+        QVERIFY(put(path("models/"+folder+"/model.safetensors"),"12345"));
+        a["draft"]=folder;
+        QCOMPARE(ModelHealth::report(a,"splash",false,{{"draftEnabled",true}})["requiredBytes"].toLongLong(),11);
+        QCOMPARE(ModelHealth::report(a,"splash",false,{{"draftEnabled",false}})["requiredBytes"].toLongLong(),4);
+        const qint64 gib=1LL<<30;
+        Match::Device device;
+        device.ram=36;
+        QVERIFY(LaunchMemory::check(device,"id",24*gib,0,{}).isEmpty());
+        auto risk=LaunchMemory::check(device,"id",29*gib,0,{});
+        QVERIFY(!risk["memoryConfirmation"].toString().isEmpty());
+        QVERIFY(LaunchMemory::check(device,"id",29*gib,0,risk["memoryConfirmation"].toString()).isEmpty());
+        QVERIFY(LaunchMemory::check(device,"id",29*gib,8*gib,{})["memory"].toMap()["blocked"].toBool());
+    }
+
     void rankingCache() {
         QTcpServer server;
         QVERIFY(server.listen(QHostAddress::LocalHost, 0));
@@ -510,6 +645,14 @@ class DownloadTest : public QObject {
         QVERIFY(Library::draftReady(folder));
         QVERIFY(!Library::draftReady("../models/" + folder));
         QCOMPARE(lib.drafts().size(),1);
+        if (!Registry::find("splash")) {
+            // The portable catalogue can store a Safetensors package on a
+            // non-Splash host. Binding must still be rejected on that host.
+            lib.bindDraft("first",folder,"splash");
+            QVERIFY(!lib.find("first").contains("draft"));
+            QCOMPARE(lib.drafts().first().toMap()["references"].toStringList().size(),0);
+            return;
+        }
         // Installed package is reused only after hash verification.
         lib.resolveDraft(lib.find("first"),pkg);
         QTRY_COMPARE(lib.find("first").value("draft").toString(),folder);

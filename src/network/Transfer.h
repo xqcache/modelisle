@@ -37,8 +37,10 @@ class Transfer : public QObject {
     explicit Transfer(QObject *p = nullptr);
     QVariantMap status() const;
     bool busy() const { return !job.isEmpty() || !others.isEmpty(); }
+    bool resumable() const { return phase=="已暂停" || phase=="失败"; }
     QString modelId() const { return Data::idOf(job); }
-    void begin(QVariantMap model, QVariantList files, bool paused = false);
+    void begin(QVariantMap model, QVariantList files, bool paused = false, QString restoredId = {});
+    void renewOperation();
     void reconnectModel();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void resume();
@@ -50,6 +52,7 @@ class Transfer : public QObject {
     void tasksChanged();
     void message(QString text);
     void validated(QVariantMap model, QVariantList staged);
+    void settled(QVariantMap result);
 
   private:
     QList<Transfer *> others;
@@ -57,7 +60,7 @@ class Transfer : public QObject {
     QPointer<QNetworkReply> reply;
     QFile out;
     QElapsedTimer clock;
-    QString phase, problem;
+    QString phase, problem, operationId;
     QVariantMap job;
     std::function<void(QString, QString)> remote;
     QVariantList parts;

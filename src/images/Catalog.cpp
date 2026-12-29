@@ -24,14 +24,15 @@ List entries(QString repo, const QJsonObject &obj) {
             !f.contains(QRegularExpression("\\.(gguf|safetensors|json|jinja|model|npz|sft|txt|tiktoken)$",
                                            QRegularExpression::CaseInsensitiveOption)))
             continue;
-        Map item{{"repo", repo},
+        Map item{{"repo", repo},{"revision",rev},
                  {"file", f},
                  {"size", size},
                  {"rel", "models/images/" + repo + "/" + rev.left(12) + "/" + f},
                  {"url", Registry::modelEndpoint + repo + "/resolve/" + rev + "/" + f}};
-        if (l.value("sha256").toString().size() == 64)
+        static const QRegularExpression sha256("^[a-f0-9]{64}$"), blob("^[a-f0-9]{40}$");
+        if (sha256.match(l.value("sha256").toString()).hasMatch())
             item["sha256"] = l.value("sha256").toString();
-        else if (size <= 16777216 && v.value("blobId").toString().size() == 40)
+        else if (size <= 16777216 && blob.match(v.value("blobId").toString()).hasMatch())
             item["gitBlob"] = v.value("blobId").toString();
         else
             continue;
@@ -56,6 +57,10 @@ QStringList Pictures::downloadedCandidates() const {
     return present;
 }
 void Pictures::scan() {
+    scanFiles();
+    emit catalogChanged();
+}
+void Pictures::scanFiles() {
     files.clear();
     QDirIterator it(path("models"), {"*.gguf", "*.safetensors", "*.sft", "model_index.json", "*.npz"},
                     QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
@@ -69,7 +74,6 @@ void Pictures::scan() {
     }
     for (auto dir : dirs)
         files << dir + "/";
-    emit catalogChanged();
 }
 List Pictures::inventory() const {
     // Include unconfigured downloads, grouping directory models by revision.
@@ -261,10 +265,14 @@ List Pictures::downloads() const {
         result << QVariant::fromValue(t);
     return result;
 }
-void Pictures::fetch(List entries, QString name, std::function<QString(List)> publish, bool tool, QString route) {
+void Pictures::fetch(List entries, QString name, std::function<QString(List)> publish, bool tool, QString route, Map recovery,bool paused) {
     auto task = new Transfer(this);
     transfers << task;
     task->setProperty("parts", entries);
+    if (!recovery.isEmpty()) task->setProperty("recovery",recovery);
+    connect(task,&Transfer::changed,this,[this,task] {
+        if (task->resumable()) emit transfersChanged();
+    });
     connect(task, &Transfer::message, this, &Pictures::message);
     connect(task, &Transfer::tasksChanged, this, [this, task] {
         if (!task->busy()) {
@@ -281,14 +289,14 @@ void Pictures::fetch(List entries, QString name, std::function<QString(List)> pu
         task->complete(error.isEmpty(), error);
     });
     task->setProperty("tool", tool);
-    Map job{{"id",id()},{"repo",name},{"quant","图片生成"},{"picture",true}};
+    Map job{{"id",recovery.value("id",id())},{"repo",name},{"quant","图片生成"},{"picture",true}};
     if (!route.isEmpty()) job["downloadProxyOverride"] = route;
-    task->begin(job, entries);
+    task->begin(job, entries,paused);
 }
-void Pictures::configureDownloaded(const List &entries, const QString &primary, const List &parts) {
+bool Pictures::configureDownloaded(const List &entries, const QString &primary, const List &parts) {
     // Only register complete, validated downloads. Never change the user's current selection.
-    QSet<QString> installed, configured;
-    for (const auto &v : profiles) configured.insert(v.toMap()["model"].toString());
+    QSet<QString> installed;
+    List additions;
     for (const auto &v : entries) installed.insert(v.toMap()["rel"].toString());
     QSet<QString> models;
     for (const auto &file : installed) {
@@ -299,7 +307,6 @@ void Pictures::configureDownloaded(const List &entries, const QString &primary, 
     }
     if (!primary.isEmpty() && !parts.isEmpty() && files.contains(primary)) models.insert(primary);
     for (const auto &file : models) {
-        if (configured.contains(file)) continue;
         auto m = automaticProfile(file);
         if (m.isEmpty()) continue;
         const auto sources = componentSources(m["kind"].toString());
@@ -320,8 +327,54 @@ void Pictures::configureDownloaded(const List &entries, const QString &primary, 
         }
         if (!validate(m).isEmpty()) continue;
         m["id"] = id();
-        storeProfile(m, false);
+        additions << m;
     }
+    return additions.isEmpty() || saveConfiguration({},additions,true);
+}
+
+QString Pictures::publishDownload(List staged,const QString &primary,const List &parts,bool complete) {
+    // Keep verified files recoverable on failure. A failed registration must
+    // never publish a partial batch or cause the next retry to miss a .part.
+    const auto oldInvalid=invalidComponents;
+    QList<QPair<QString,QString>> moved;
+    auto rollback=[&](const QString &why) {
+        QStringList retained;
+        for (auto it=moved.crbegin();it!=moved.crend();++it)
+            if (!QFile::rename(it->first,it->second)) retained<<it->first;
+        invalidComponents=oldInvalid;
+        scan();
+        if (!retained.isEmpty()) return why+" · 无法回退，文件保留在 "+retained.join(", ");
+        return why;
+    };
+    QSet<QString> destinations;
+    for (const auto &entry:staged) {
+        const auto f=entry.toMap();
+        const auto rel=f.value("rel").toString();
+        const auto tmp=f.value("tmp").toString();
+        const QFileInfo file(tmp);
+        if (!rel.startsWith("models/images/") || !under(home(),rel) || destinations.contains(rel.toCaseFolded()) ||
+            !file.isFile() || file.isSymLink() || file.size()!=f.value("size").toLongLong() ||
+            QFileInfo::exists(path(rel)) || !QDir().mkpath(QFileInfo(path(rel)).absolutePath()))
+            return "无法安装文件 "+rel;
+        destinations.insert(rel.toCaseFolded());
+    }
+    for (const auto &entry:staged) {
+        const auto f=entry.toMap();
+        const auto rel=f.value("rel").toString();
+        const auto tmp=f.value("tmp").toString();
+        if (!under(home(),rel) || !QFile::rename(tmp,path(rel))) return rollback("无法安装文件 "+rel);
+        moved.append({path(rel),tmp});
+        invalidComponents.remove(rel);
+    }
+    scanFiles();
+    if (!complete) {
+        staged.removeIf([](const QVariant &item) {
+            return item.toMap().value("rel").toString().section('/',5).startsWith("transformer/");
+        });
+    }
+    if (!configureDownloaded(staged,primary,parts)) return rollback("配置未登记，文件已退回暂存目录，请重试");
+    emit catalogChanged();
+    return {};
 }
 void Pictures::download(List requested, QString route) {
     if (blocked() || requested.isEmpty())
@@ -361,25 +414,81 @@ void Pictures::download(List requested, QString route) {
     // directory selection must not register as a complete model.
     const bool complete = !candidates.isEmpty() && std::all_of(candidates.cbegin(), candidates.cend(),
         [&requested](const QVariant &item) { return requested.contains(item); });
-    fetch(batch, batch.first().toMap()["repo"].toString(),
-          [this, primary = dependencyWeight, parts = checkedParts, complete](List staged) -> QString {
-        for (auto v : staged) {
-            auto f = v.toMap();
-            auto rel = f.value("rel").toString();
-            if (!under(home(), rel) || !QDir().mkpath(QFileInfo(path(rel)).absolutePath()) ||
-                !QFile::rename(f["tmp"].toString(), path(rel)))
-                return "无法安装文件 " + rel;
-            invalidComponents.remove(rel);
+    queueImages(batch,route,dependencyWeight,checkedParts,complete);
+}
+
+void Pictures::queueImages(const List &batch,const QString &route,const QString &primary,const List &parts,
+                           bool complete,QString savedId) {
+    // Persist pinned selectors, never a URL or absolute destination. Only the
+    // daemon persists jobs. A restart must not silently resume any traffic.
+    List pins,dependencies;
+    for (const auto &v:batch) {
+        auto f=v.toMap();
+        f.remove("url");
+        f.remove("rel");
+        pins<<f;
+    }
+    for (const auto &v:parts) {
+        const auto p=v.toMap();
+        if (p.contains("error")) continue;
+        Map ref{{"role",p.value("role")}};
+        if (p.contains("local")) ref["local"]=p.value("local");
+        else ref["rel"]=p.value("entry").toMap().value("rel");
+        dependencies<<ref;
+    }
+    Map record{{"id",savedId.isEmpty()?id():savedId},{"files",pins},{"primary",primary},
+               {"parts",dependencies},{"complete",complete},{"route",DownloadRoute::resolve(route)}};
+    fetch(batch,batch.first().toMap().value("repo").toString(),
+          [this,primary,parts,complete](List staged) {
+        return publishDownload(staged,primary,parts,complete);
+    },false,route,record,!savedId.isEmpty());
+}
+
+bool Pictures::restoreImages(const Map &record) {
+    const auto key=idOf(record);
+    const auto route=DownloadRoute::resolve(record.value("route"));
+    const auto pins=record.value("files").toList();
+    if (pins.isEmpty() || pins.size()>4096 || record.value("route").toString().isEmpty() || route.isEmpty() ||
+        !QRegularExpression("^[0-9a-f-]{32,36}$").match(key).hasMatch()) return false;
+    QSet<QString> occupied;
+    for (auto *t:transfers) {
+        if (t->modelId()==key) return false;
+        for (const auto &entry:t->property("parts").toList()) occupied.insert(entry.toMap().value("rel").toString().toCaseFolded());
+    }
+    List batch,parts;
+    QSet<QString> files;
+    for (const auto &v:pins) {
+        const auto pin=v.toMap();
+        const Map blob{{"rfilename",pin.value("file")},{"size",pin.value("size")},
+                       {"lfs",Map{{"sha256",pin.value("sha256")}}},{"blobId",pin.value("gitBlob")}};
+        const auto entries=versionFiles(QJsonObject::fromVariantMap({{"id",pin.value("repo")},{"sha",pin.value("revision")},
+                                                                      {"siblings",List{blob}}}));
+        if (entries.size()!=1) return false;
+        const auto rel=entries.first().toMap().value("rel").toString();
+        if (occupied.contains(rel.toCaseFolded()) || !under(home(),rel)) return false;
+        occupied.insert(rel.toCaseFolded());
+        files.insert(rel);
+        batch<<entries.first();
+    }
+    for (const auto &v:record.value("parts").toList()) {
+        const auto pin=v.toMap();
+        const auto role=pin.value("role").toString();
+        if (role!="encoder" && role!="vae") return false;
+        Map part{{"role",role}};
+        if (pin.contains("local")) {
+            const auto local=pin.value("local").toString();
+            if (!local.startsWith("models/") || !under(home(),local) || !usableComponent(local,role)) return false;
+            part["local"]=local;
+        } else {
+            if (!files.contains(pin.value("rel").toString())) return false;
+            part["entry"]=Map{{"rel",pin.value("rel")}};
         }
-        scan();
-        if (!complete) {
-            staged.removeIf([](const QVariant &item) {
-                return item.toMap().value("rel").toString().section('/',5).startsWith("transformer/");
-            });
-        }
-        configureDownloaded(staged, primary, parts);
-        return {};
-    }, false, route);
+        parts<<part;
+    }
+    const auto primary=record.value("primary").toString();
+    if (!primary.isEmpty() && (!primary.startsWith("models/images/") || !under(home(),primary))) return false;
+    queueImages(batch,route,primary,parts,record.value("complete").toBool(),key);
+    return true;
 }
 void Pictures::installError(QString error) {
     installation.clear();
@@ -453,6 +562,12 @@ void Pictures::install(QString engine, QString route) {
     installation = "下载中 · 见下载管理";
     emit catalogChanged();
     auto version = asset["version"].toString();
+    asset["toolEngine"]=engine;
+    for (const auto &v:engines()) {
+        const auto info=v.toMap();
+        if (idOf(info)==engine)
+            asset["toolBase"]=info.value("installed").toBool()?info.value("version").toString():QString();
+    }
     fetch({asset}, "引擎 · " + engine, [this, engine, version](List parts) -> QString {
         unpack(engine, parts.first().toMap()["tmp"].toString(), version);
         return {};

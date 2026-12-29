@@ -15,15 +15,43 @@ Map summary(const Map &job, const char *state) {
 }
 }
 
+bool ImageQueue::acquireWriter() {
+    if (writer) return false;
+    writer=std::make_unique<QLockFile>(path("run/studio.lock"));
+    writer->setStaleLockTime(0);
+    if (writer->tryLock()) return true;
+    writer.reset();
+    return false;
+}
+
+void ImageQueue::releaseWriter() {
+    if (!writer) return;
+    bool pausedTool=false;
+    for (auto *t:pictures->transfers) {
+        if (!t->resumable()) return;
+        pausedTool |= t->property("tool").toBool();
+    }
+    if (pictures->installation.isEmpty() || pausedTool) writer.reset();
+}
+
+void ImageQueue::persistTransfers() {
+    if (!writer) return;
+    List pending;
+    for (auto *t:pictures->transfers) {
+        const auto record=t->property("recovery").toMap();
+        if (!record.isEmpty()) pending<<record;
+    }
+    if (!write("config/image-downloads.json",{{"pending",pending}})) problem="Cannot save pending image downloads";
+}
+
 void ImageQueue::create() {
     pictures=std::make_unique<Pictures>(this);
     auto *p=pictures.get();
     connect(p,&Pictures::message,this,[this](QString text){problem=text;});
-    auto unlock=[this,p]{
-        if (p->transfers.isEmpty() && p->installation.isEmpty()) writer.reset();
-    };
-    connect(p,&Pictures::transfersChanged,this,unlock);
-    connect(p,&Pictures::catalogChanged,this,unlock);
+    for (const auto &job:read("config/image-downloads.json").value("pending").toList())
+        if (!p->restoreImages(job.toMap())) problem="Invalid image download record. Review image versions.";
+    connect(p,&Pictures::transfersChanged,this,[this]{persistTransfers();releaseWriter();});
+    connect(p,&Pictures::catalogChanged,this,&ImageQueue::releaseWriter);
     connect(p,&Pictures::dependenciesReady,this,[this,p](int revision,List parts){
         if (!waiting || revision!=p->dependencyRevision) return;
         for (auto v : parts) {
@@ -72,6 +100,7 @@ Map ImageQueue::snapshot() const {
 
 Map ImageQueue::command(const Map &req) {
     const auto action=req.value("action").toString();
+    if (!pictures && req.value("transfers").toBool() && QFileInfo::exists(path("config/image-downloads.json"))) create();
     if (action=="watch" || action=="jobs") {
         auto state=snapshot();
         if (action=="watch" && req.value("recent").toBool()) {

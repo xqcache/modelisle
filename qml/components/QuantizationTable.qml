@@ -23,8 +23,11 @@ ColumnLayout {
     readonly property int sizeWidth: 103
     readonly property int titleWidth: Math.max(0, width - featureWidth - sizeWidth - 14)
     function filename(entry) {
-        const path = entry?.files?.find(f => f.role === "weight")?.path || ""
-        return path.startsWith(entry?.repo + "/") ? path.slice(entry.repo.length + 1) : path
+        const weights = (entry?.files || []).filter(f => f.role === "weight")
+        return weights.slice(0, entry?.sharedShard ? 2 : 1).map(f => {
+            const path = f.path || ""
+            return path.startsWith(entry.repo + "/") ? path.slice(entry.repo.length + 1) : path
+        }).join("  +  ")
     }
     function reveal(index) {
         if (index === 0) list.positionViewAtBeginning()

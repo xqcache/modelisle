@@ -162,6 +162,9 @@ int main(int argc,char **argv) {
     CHECK(QDir().mkpath(path("engines/splash/python/bin")));
     CHECK(QDir().mkpath(path("engines/splash/install")));
     CHECK(QFile::link(QStandardPaths::findExecutable("python3"),path("engines/splash/python/bin/python3")));
+    QFile package(path("engines/splash/install/__init__.py"));
+    CHECK(package.open(QIODevice::WriteOnly));
+    package.close();
     QFile launcher(path("engines/splash/install/launcher.py"));
     CHECK(launcher.open(QIODevice::WriteOnly));
     launcher.write(R"PY(import sys, os, json, http.server
@@ -173,18 +176,32 @@ if __name__ == "__main__":
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             assert self.path == "/status"
+            body=json.dumps(dict(ready=True,instance=dict(pid=os.getpid()),
+                metrics=dict(prefill_input_tokens=5,decode_output_tokens=9))).encode()
             self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
             self.end_headers()
-            self.wfile.write(json.dumps(dict(ready=True,instance=dict(pid=os.getpid()),
-                metrics=dict(prefill_input_tokens=5,decode_output_tokens=9))).encode())
+            self.wfile.write(body)
     http.server.HTTPServer(("127.0.0.1",int(sys.argv[sys.argv.index("--port")+1])),Handler).serve_forever()
 )PY");
     launcher.close();
     auto options=profile(item);
-    options["port"]=port;
+    // The previous worker just closed its listener. Do not depend on the
+    // OS permitting another engine to reclaim a port in TIME_WAIT.
+    CHECK(preferred.listen(QHostAddress::LocalHost,0));
+    options["port"]=int(preferred.serverPort());
+    preferred.close();
     CHECK(write("config/profiles/sample.json",options));
     session.serve("sample","splash",8192);
-    CHECK(wait([&]{return session.instances().value(0).toMap().value("outputTokens").toInt()==9;}));
+    if (!wait([&]{return session.instances().value(0).toMap().value("outputTokens").toInt()==9;})) {
+        qWarning()<<"Synthetic Splash status"<<session.instances();
+        for (const auto &name:QDir(path("run/logs")).entryList({"*.log"},QDir::Files)) {
+            QFile log(path("run/logs/"+name));
+            if (log.open(QIODevice::ReadOnly)) qWarning()<<log.readAll().right(1500);
+        }
+        CHECK(false);
+    }
     CHECK(profile(item)==options);
     const auto splash=session.instances().first().toMap();
     CHECK(splash["engine"]=="splash" && splash["context"].toInt()==8192);
@@ -250,6 +267,85 @@ if __name__ == "__main__":
         viewer.transfer.tasks().first().value<Transfer *>()->cancel();
         CHECK(wait([&]{return !viewer.submitting() && !viewer.transfer.busy();}));
         CHECK(command("list").value("items").toList().isEmpty());
+    }
+    // A canceled repair must never turn into success just because an
+    // installed manifest (or a subsequent successful repair) exists.
+    {
+        const auto first=repo+"/model-Q4_K_M-00001-of-00002.gguf";
+        const auto second=repo+"/model-Q4_K_M-00002-of-00002.gguf";
+        auto weight = [&](QString name) -> Map {
+            return {{"path",name},{"size",4},{"sha256",sha},{"role","weight"}};
+        };
+        auto broken=selected;
+        broken["files"]=List{weight(first),weight(second)};
+        broken["parts"]=2;
+        QFile shard(path("models/"+first));
+        CHECK(shard.open(QIODevice::WriteOnly) && shard.write("test")==4);
+        shard.close();
+        CHECK(write("config/models.json",{{"models",List{item,broken}}}));
+        auto repair = [&] {
+            return Ipc::call({{"op","download"},{"action","repair"},{"id",id},
+                              {"model",Map{{"id",id}}},{"paths",QStringList{second}},{"proxy",route}});
+        };
+        auto observe = [&](QString key) {
+            return Ipc::call({{"op","download"},{"action","status"},{"id",id},{"operationId",key}});
+        };
+        const auto old=repair().value("operationId").toString();
+        CHECK(!old.isEmpty() && observe(old).value("phase")=="下载中");
+        CHECK(command("pause").value("phase")=="已暂停");
+        CHECK(observe(old).value("phase")=="已暂停");
+        CHECK(command("cancel").value("phase")=="canceled");
+        CHECK(!QFileInfo::exists(path("models/"+second)) && observe(old).value("phase")=="canceled");
+        CHECK(command("status").value("phase")=="canceled");
+        const auto otherUrl=Registry::modelEndpoint+repo+"/resolve/"+rev+"/"+second.section('/',2);
+        QFile staged(path("cache/downloads/"+digest(otherUrl)+".part"));
+        CHECK(staged.open(QIODevice::WriteOnly) && staged.write("test")==4);
+        staged.close();
+        const auto current=repair().value("operationId").toString();
+        CHECK(!current.isEmpty() && current!=old);
+        CHECK(wait([&]{return observe(current).value("phase")=="completed";}));
+        CHECK(observe(old).value("phase")=="canceled");
+        CHECK(Data::sha(path("models/"+second))==sha);
+    }
+    {
+        // Make the daemon return several pages, not just accept a large plan.
+        const QString repo="fixture/Studio-Images";
+        const auto cache="cache/metadata/cli-"+digest(Registry::modelEndpoint+"api/models/"+repo+"?blobs=true")+".json";
+        List files;
+        for (int i=0;i<512;++i) {
+            const auto name=QString("sdxl-%1-Q4_K_M.gguf").arg(i,4,10,QChar('0'));
+            files<<Map{{"rfilename",name},{"size",4},{"lfs",Map{{"sha256",sha}}}};
+        }
+        CHECK(write(cache,{{"id",repo},{"sha",rev},{"siblings",files}}));
+        Map query{{"op","image"},{"action","versions"},{"catalog",true},{"repo",repo},{"revision",rev}};
+        const auto versions=Ipc::call(query);
+        CHECK(versions.value("items").toList().size()==files.size());
+        CHECK(Ipc::frame(versions).size()>Ipc::maxFrame);
+        CHECK(write(cache,{{"id",repo},{"sha",QString(40,'f')},{"siblings",files}}));
+        CHECK(Ipc::call(query).value("code").toInt()==3);
+    }
+    for (int count:{128,384,512}) {
+        const QString largeRepo="fixture/Dense-GGUF";
+        List siblings;
+        for (int i=1;i<=count;++i) {
+            const auto file=QString("Dense-Model-Q4_K_M-%1-of-%2.gguf")
+                                .arg(i,5,10,QChar('0')).arg(count,5,10,QChar('0'));
+            siblings<<Map{{"rfilename",file},{"size",4},{"lfs",Map{{"sha256",sha}}}};
+        }
+        const auto model=parse({{"id",largeRepo},{"sha",rev},{"siblings",siblings}}).value(0).toMap();
+        CHECK(model.value("parts").toInt()==count);
+        const auto job=Ipc::call({{"op","download"},{"action","pull"},{"model",model},{"proxy",route}});
+        const auto operation=job.value("operationId").toString();
+        CHECK(!operation.isEmpty());
+        auto ctrl=[&](QString action) {
+            return Ipc::call({{"op","download"},{"action",action},{"id",idOf(model)},{"operationId",operation}});
+        };
+        CHECK(ctrl("pause").value("phase")=="已暂停");
+        CHECK(ctrl("status").value("count").toInt()==count);
+        CHECK(ctrl("resume").value("phase")=="下载中");
+        CHECK(ctrl("cancel").value("phase")=="canceled");
+        CHECK(ctrl("status").value("phase")=="canceled");
+        CHECK(QDir(path("cache/metadata")).entryList({"plan-*"},QDir::Files).isEmpty());
     }
     CHECK(!Ipc::call({{"op","shutdown"}}).contains("error"));
     CHECK(wait([&]{ return !QFile::exists(path("run/llmsd.lock")); }));

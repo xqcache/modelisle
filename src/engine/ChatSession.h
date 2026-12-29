@@ -1,4 +1,5 @@
 #pragma once
+#include "ChatStream.h"
 #include <QtNetwork>
 #include <QtCore>
 #include <QNetworkAccessManager>
@@ -80,7 +81,8 @@ class ChatSession : public QObject {
     int outputTokens = 0;
     void resetTiming();
     QByteArray pending, pastedPng;
-    bool done = false, completed = false;
+    ChatStream output;
+    bool completed = false;
     QJsonArray conversation;
     QJsonObject turn;
 };

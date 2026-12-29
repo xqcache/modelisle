@@ -9,8 +9,12 @@ class Downloads {
     Data::List inactive;
     QDateTime savedAt;
     Data::List statuses() const;
-    QHash<QString,Data::Map> failed;
-    QHash<QString,QString> draftRevisions, draftEngines;
+    // Terminal rows are immutable for a given operation. A new request for
+    // the same model must not satisfy an older CLI waiter.
+    QHash<QString,Data::Map> outcomes;
+    QHash<QString,QString> latest;
+    QQueue<QString> recent;
+    void settle(Data::Map row);
     int active() const;
   public:
     bool busy() const { return active() != 0; }

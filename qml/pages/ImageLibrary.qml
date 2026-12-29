@@ -310,11 +310,12 @@ ColumnLayout {
                         kind: "danger"
                         onClicked: {
                             const m = lib.current;
+                            const version = lib.service.profileVersion(m.id);
                             win.ask(qsTr("移除模型配置？"), qsTr("保留权重与全部组件。"), qsTr("移除"), () => lib.service.saveProfile({
                                     id: m.id,
                                     name: m.name,
                                     remove: true
-                                }));
+                                },version));
                         }
                     }
                     Item {

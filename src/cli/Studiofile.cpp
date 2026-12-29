@@ -1,6 +1,8 @@
 #include "Client.h"
+#include "core/ComponentScope.h"
 #include "ModelNames.h"
 #include "models/DraftFiles.h"
+#include "models/ModelHealth.h"
 
 namespace Cli {
 namespace {
@@ -63,17 +65,22 @@ void transfer(const QString &source, const Map &file, const QString &destination
 }
 
 struct Bundle {
-    Map spec, model, draft;
-    List files;
+    Map spec, model;
+    List files, packages;
     qint64 bytes = 0;
 };
 
 // Recreate catalog entries through the same adapters as a network install.
 // Never accept an ID, launch options, URL or absolute destination from a bundle.
-Bundle describe(const Map &input, const Map &draft, bool exporting) {
+Bundle describe(const Map &input, const Map &draft, const Map &gguf, bool exporting) {
     Bundle b;
     QSet<QString> paths;
-    auto component = [&](const Map &entry, bool isDraft) {
+    bool extended=false;
+    auto component = [&](const Map &entry, const QString &engine) {
+        const bool isDraft=!engine.isEmpty();
+        const bool sidecar=engine=="llama";
+        const auto source=entry.value("sourceFile").toString();
+        QSet<QString> weightRevisions;
         const auto repo = entry.value("repo").toString();
         const auto rev = entry.value("revision").toString();
         const auto folder = isDraft ? entry.value("folder").toString() : repo;
@@ -92,7 +99,15 @@ Bundle describe(const Map &input, const Map &draft, bool exporting) {
             auto role = f.value("role").toString();
             if (isDraft) role = name=="config.json" ? "draft-config" : "draft-weight";
             Map file{{"role",role},{"path",rel},{"size",size}};
-            Map sibling{{"rfilename",name},{"size",size}};
+            if (f.contains("revision")) {
+                const auto pin=f.value("revision").toString();
+                if (isDraft || !DraftFiles::hexHash(pin,40)) invalid();
+                file["revision"]=pin;
+                extended=true;
+            }
+            if (role=="weight") weightRevisions.insert(file.value("revision",rev).toString());
+            if (sidecar && name!="draft.gguf") invalid();
+            Map sibling{{"rfilename",sidecar?source:name},{"size",size}};
             const auto git = f.value("gitBlob").toString();
             if (isDraft && !git.isEmpty()) {
                 if (name!="config.json" || size>1024*1024 || !DraftFiles::hexHash(git,40)) invalid();
@@ -114,26 +129,37 @@ Bundle describe(const Map &input, const Map &draft, bool exporting) {
         Map metadata{{"id",repo},{"sha",rev},{"siblings",siblings}};
         Map spec{{"repo",repo},{"revision",rev},{"files",files}};
         if (isDraft) {
-            b.draft = DraftFiles::package(metadata,repo,folder);
-            if (b.draft.isEmpty() || files.size()!=DraftFiles::parts.size()) invalid();
-            b.model["draft"] = folder;
+            const auto pkg=sidecar ? DraftFiles::selectedPackage(metadata,engine,source)
+                                   : DraftFiles::package(metadata,repo,folder);
+            if (pkg.isEmpty() || pkg.value("folder")!=folder || DraftFiles::payload(pkg).size()!=files.size()) invalid();
+            if (sidecar) spec["sourceFile"]=source;
+            b.packages<<pkg;
+            DraftFiles::bindTo(b.model,engine,folder);
             spec["folder"] = folder;
         } else {
-            const auto variants = parse(metadata);
+            const auto variants = ComponentScope::selectedVariants(metadata);
             if (variants.size()!=1) invalid();
             b.model = variants.first().toMap();
             b.model.remove("draft");
             b.model.remove("projectors");
             if (b.model.value("family").toString().isEmpty()) b.model["family"] = repo.section('/',-1);
-            if (b.model.value("files").toList()!=files || b.model.value("quant")!=entry.value("quant")
+            auto canonical=files;
+            for (auto &v:canonical) {
+                auto file=v.toMap();
+                file.remove("revision");
+                v=file;
+            }
+            if (weightRevisions.size()!=1 || b.model.value("files").toList()!=canonical || b.model.value("quant")!=entry.value("quant")
                 || (entry.contains("parts") && entry.value("parts")!=b.model.value("parts"))) invalid();
+            b.model["files"]=files;
             spec["quant"] = b.model.value("quant");
         }
         return spec;
     };
-    b.spec = component(input,false);
-    b.spec["format"] = "modelisle/v1";
-    if (!draft.isEmpty()) b.spec["draft"] = component(draft,true);
+    b.spec = component(input,{});
+    if (!draft.isEmpty()) b.spec["draft"] = component(draft,"splash");
+    if (!gguf.isEmpty()) b.spec["draftBindings"]=Map{{"llama",component(gguf,"llama")}};
+    b.spec["format"]=(extended || !gguf.isEmpty())?"modelisle/v2":"modelisle/v1";
     return b;
 }
 
@@ -144,7 +170,7 @@ Bundle load(const QString &dir) {
     const auto doc = QJsonDocument::fromJson(file.read(manifestLimit+1));
     if (!doc.isObject()) invalid();
     const auto spec = doc.object().toVariantMap();
-    auto b = describe(spec,spec.value("draft").toMap(),false);
+    auto b = describe(spec,spec.value("draft").toMap(),spec.value("draftBindings").toMap().value("llama").toMap(),false);
     if (doc!=QJsonDocument::fromVariant(b.spec)) invalid();
     return b;
 }
@@ -177,13 +203,16 @@ void exportBundle(QStringList args) {
     const auto selector = takeSelector(args);
     const auto dir = directory(args);
     const auto m = ModelNames().resolve(models(),selector,quant);
-    const auto folder = m.value("draft").toString();
-    Map draft;
-    if (!folder.isEmpty()) {
-        draft = DraftFiles::manifest(folder);
-        if (draft.isEmpty()) fail(1,tr("Missing draft manifest","缺少草稿模型清单"));
-    }
-    auto b = describe(m,draft,true);
+    auto package=[&](const QString &engine) -> Map {
+        const auto folder=DraftFiles::binding(m,engine);
+        if (folder.isEmpty()) return {};
+        const auto pkg=DraftFiles::manifest(folder);
+        if (pkg.isEmpty() || pkg.value("engine","splash")!=engine)
+            fail(1,tr("Missing or mismatched draft manifest","草稿模型清单缺失或不匹配"));
+        return pkg;
+    };
+    for (auto key:DraftFiles::bindings(m).keys()) if (key!="splash" && key!="llama") invalid();
+    auto b=describe(m,package("splash"),package("llama"),true);
     const QFileInfo target(dir);
     if (target.exists() || target.isSymLink()) fail(3,tr("Output already exists","导出目录已存在"));
     requirePath(home(),"models");
@@ -201,7 +230,8 @@ void exportBundle(QStringList args) {
 void checkTarget(const Bundle &b, bool checkHashes) {
     for (auto file : {"models","config/models.json","config/downloads.json","run/studio.lock","run/studio-windows"})
         requirePath(home(),QDir(home()).relativeFilePath(path(file)));
-    for (const auto &v : models()) {
+    const auto registered=models();
+    for (const auto &v : registered) {
         const auto m = v.toMap();
         if (idOf(m)==idOf(b.model) || m.value("alias")==b.model.value("alias"))
             fail(3,tr("Model already registered","模型已登记"));
@@ -212,6 +242,8 @@ void checkTarget(const Bundle &b, bool checkHashes) {
         const auto f = v.toMap();
         const auto rel = "models/"+f.value("path").toString();
         requirePath(home(),rel);
+        const auto block=ModelHealth::writeBlock(registered,f,idOf(b.model));
+        if (!block.isEmpty()) fail(3,ModelHealth::label(block,chinese)+" · "+rel);
         if (QFileInfo::exists(path(rel))) {
             // Shared files are reused only after checking their contents.
             if (!QFileInfo(path(rel)).isFile() || QFileInfo(path(rel)).size()!=f.value("size").toLongLong()
@@ -219,14 +251,15 @@ void checkTarget(const Bundle &b, bool checkHashes) {
                 fail(3,tr("Conflicting file: ","文件冲突：")+rel);
         }
     }
-    if (!b.draft.isEmpty()) {
-        const auto folder = b.draft.value("folder").toString();
+    for (const auto &value:b.packages) {
+        const auto draft=value.toMap();
+        const auto folder = draft.value("folder").toString();
         const auto rel = "models/"+folder+"/studio-draft.json";
         requirePath(home(),rel);
         if (QFileInfo::exists(path(rel))) {
             const auto saved = DraftFiles::manifest(folder);
-            if (saved.value("repo")!=b.draft.value("repo") || saved.value("revision")!=b.draft.value("revision")
-                || saved.value("files")!=b.draft.value("files"))
+            if (saved.value("repo")!=draft.value("repo") || saved.value("revision")!=draft.value("revision")
+                || saved.value("files")!=draft.value("files"))
                 fail(3,tr("Conflicting draft manifest","草稿模型清单冲突"));
         }
     }
@@ -248,10 +281,11 @@ void install(const Bundle &b, const QString &source) {
             pending << rel;
         }
     }
-    if (!b.draft.isEmpty()) {
-        const auto rel = b.draft.value("folder").toString()+"/studio-draft.json";
+    for (const auto &value:b.packages) {
+        const auto draft=value.toMap();
+        const auto rel = draft.value("folder").toString()+"/studio-draft.json";
         if (!QDir().mkpath(QFileInfo(stage.filePath(rel)).absolutePath())) invalid();
-        writeNew(stage.filePath(rel),b.draft);
+        writeNew(stage.filePath(rel),draft);
         pending << rel;
     }
     // Only publish verified files. Recheck conflicts after staging, under both library locks.

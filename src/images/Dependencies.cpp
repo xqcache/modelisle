@@ -153,8 +153,7 @@ void Pictures::resolveDependencies(int revision, List parts, bool editor) {
         if (!editor) emit dependenciesReady(revision,rows);
         else if (downloads.isEmpty()) {
             scan();
-            configureDownloaded({}, dependencyWeight, rows);
-            emit message("组件已在本地，校验通过");
+            if (configureDownloaded({},dependencyWeight,rows)) emit message("组件已在本地，校验通过");
         } else {
             details << "合计下载 " + QLocale().formattedDataSize(bytes);
             emit plan(downloads, details.join("\n"));

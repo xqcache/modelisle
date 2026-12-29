@@ -119,9 +119,12 @@ int main(int argc, char **argv) {
                 }
                 if (req.value("op")!="observe" && req.value("op")!="watchDownloads" &&
                     req.value("action")!="watch" && req.value("action")!="toolStatus") idle.restart();
-                auto result = tooLarge ? Ipc::error(2,"Frame too large") : handle(req);
-                auto data = Ipc::frame(result);
-                socket->write(data.size() > Ipc::maxFrame ? Ipc::frame(Ipc::error(1,"Response too large")) : data);
+                const auto paged=req.take("pagedReplies").toBool();
+                const auto plan=req.value("op")=="downloadPlan";
+                if (plan && req.value("protocol").toInt()==Ipc::version) req=Ipc::DownloadPlan::resolve(req);
+                const auto result=tooLarge?Ipc::error(2,"Frame too large"):
+                    plan && req.isEmpty()?Ipc::error(3,"Download plan changed. Review again."):handle(req);
+                socket->write(Ipc::response(result,paged));
                 socket->disconnectFromServer();
             };
             QObject::connect(socket,&QLocalSocket::readyRead,socket,receive);

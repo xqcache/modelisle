@@ -13,6 +13,11 @@ ColumnLayout {
         const epoch = win.healthEpoch
         return win.reportFor(modelInfo)
     }
+    readonly property real estimatedBytes: Number(health.requiredBytes || 0) +
+        studio.services.instances.filter(m => m.state !== "failed" && !(m.modelId === mid && m.engine === win.engineId))
+            .reduce((total,m) => total + Number(m.weightBytes || 0),0)
+    readonly property bool memoryBlocked: health.ramBytes > 0 && estimatedBytes > health.ramBytes
+    readonly property bool memoryRisk: health.ramBytes > 0 && estimatedBytes > health.budgetBytes
     // Keep the scroll position when periodic checks find no changes.
     readonly property string rowSnapshot: JSON.stringify(health.rows || [])
     readonly property var rows: JSON.parse(rowSnapshot)
@@ -65,9 +70,11 @@ ColumnLayout {
     }
     function upgrade(names) {
         const id = mid, revision = update.model.revision
-        const size = update.model.files.filter(f => names.includes(f.path.split("/").slice(2).join("/"))).reduce((total,f)=>total+Number(f.size),0)
-        win.askDownload(qsTr("文件更新"),names.join("\n")+"\n"+win.pretty(size),route => {
-            if (library.updates[id]?.model?.revision === revision) library.updateFiles(id,names,route)
+        const plan = library.updateSelection(id,names)
+        if (!plan.names?.length) return
+        win.askDownload(qsTr("文件更新"),plan.names.join("\n")+"\n"+win.pretty(plan.size),route => {
+            if (library.updates[id]?.model?.revision === revision && library.updates[id]?.base === plan.base)
+                library.updateFiles(id,plan.names,route)
         })
     }
     function updateDraft(row) {
@@ -89,13 +96,15 @@ ColumnLayout {
             RowLayout {
                 PanelTitle { Layout.maximumWidth: Math.max(100,panel.width-310); font.pixelSize: 20; text: panel.modelInfo.family || "" }
                 Pill { text: panel.modelInfo.quant || "" }
+                Pill { visible: !!panel.modelInfo.sharedShard; text: panel.modelInfo.sharedShard || "" }
             }
             LabelText { Layout.fillWidth: true; text: panel.modelInfo.repo || ""; color: win.colors.muted; elide: Text.ElideMiddle }
         }
         LabelText {
             visible: !panel.modelInfo.managedExternally
-            text: "●  " + (panel.health.blocked ? qsTr("无法启动") : qsTr("可启动"))
-            color: panel.health.blocked ? win.colors.danger : win.colors.positive
+            text: "●  " + (panel.health.blocked ? qsTr("无法启动") : panel.memoryBlocked ? qsTr("内存不足") :
+                panel.memoryRisk ? qsTr("超出建议预算") : qsTr("文件齐全"))
+            color: panel.health.blocked || panel.memoryBlocked ? win.colors.danger : panel.memoryRisk ? win.colors.warning : win.colors.positive
         }
     }
     RowLayout {
@@ -158,7 +167,7 @@ ColumnLayout {
                         font.pixelSize: 15
                         text: panel.health.projectorType ? qsTr("%1 不支持该视觉投影").arg(win.engine.name) :
                             panel.health.blocked ? qsTr("启动受阻 · %1 项文件异常").arg(panel.health.blocked) :
-                            panel.bad.length ? qsTr("可选组件异常") : qsTr("启动检查通过")
+                            panel.bad.length ? qsTr("可选组件异常") : qsTr("文件检查通过")
                     }
                     LabelText {
                         Layout.fillWidth: true
@@ -170,7 +179,9 @@ ColumnLayout {
                             "unknown projector type: " + panel.health.projectorType + (panel.health.canDisableVision ? " · " + qsTr("可关闭图片输入，改用纯文本。") : "") :
                             panel.bad.length ?
                             panel.bad.map(f=>win.roleName(f.role)+" · "+win.stateName(f.state)).join("，") :
-                            qsTr("按当前配置检查文件，完整校验请使用 SHA-256。")
+                            (panel.health.ramBytes > 0 ? qsTr("权重合计 %1 · 建议预算 %2 · 物理内存 %3")
+                                .arg(win.pretty(panel.estimatedBytes)).arg(win.pretty(panel.health.budgetBytes)).arg(win.pretty(panel.health.ramBytes))
+                                : qsTr("无法读取内存容量")) + " · " + qsTr("启动时会重新检查内存。")
                     }
                 }
                 Btn {

@@ -211,7 +211,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 os.write(master, keys)
             data = b""
             deadline = time.monotonic() + 5
-            while text.encode() not in data:
+            terms = (text,) if isinstance(text, str) else text
+            while not all(term.encode() in data for term in terms):
                 assert time.monotonic() < deadline, (text, data[-800:])
                 if select.select([master], [], [], .1)[0]:
                     data += os.read(master, 16384)
@@ -223,10 +224,11 @@ with tempfile.TemporaryDirectory() as tmp:
             expect("No change", b"\x1b")
             expect(folder, b"l")
             expect("Enter Search", b"/")
-            expect("Sources 1", repo.encode()+b"\r")
-            expect("Format supported", b"r")
-            expect("Probe", b"r")
-            expect("Q8_0", b"r")
+            # Wait for the last row of each completed frame. A prior frame's
+            # trailing bytes must not trigger Enter while a refresh is busy.
+            frame = ("Sources 1", "Format supported", "Probe", "Q8_0", "Check compatibility before linking.")
+            expect(frame, repo.encode()+b"\r")
+            expect(frame, b"r")
             expect("Enter Confirm", b"\r")
             expect("No change", b"\x1b")
             expect("Local models", b"\x1b")

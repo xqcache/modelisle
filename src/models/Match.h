@@ -10,6 +10,7 @@ struct Device {
     double budget() const;
 };
 Device deviceFor(const Data::Map &resources = {});
+bool selectableLanguage(const Data::Map &variant);
 Data::Map language(const Device &device, const Data::List &variants);
 Data::Map picture(const Device &device, const Data::List &entries);
 Data::Map tool(const Device &device, const Data::List &tools, const Data::Map &model,

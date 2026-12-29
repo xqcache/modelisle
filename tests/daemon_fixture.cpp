@@ -11,6 +11,7 @@ int main(int argc, char **argv) {
     server.setProxy(QNetworkProxy::NoProxy);
     const bool image=args.contains("--listen-port");
     const auto secret=image ? option("--api-key") : QString();
+    if (image) QThread::msleep(qBound(0,qEnvironmentVariableIntValue("MODELISLE_TEST_BIND_DELAY_MS"),2000));
     if (option(image?"--listen-ip":"--host")!="127.0.0.1" ||
         !server.listen(QHostAddress::LocalHost,option(image?"--listen-port":"--port").toUShort())) return 1;
     qInfo() << "Fixture listening";
@@ -48,7 +49,7 @@ int main(int argc, char **argv) {
                     qInfo() << "Chat request";
                     auto request = QJsonDocument::fromJson(raw.mid(pos+4)).object();
                     if (request["model"].toString()!=alias) return s->abort();
-                    auto content=request["messages"].toArray().last().toObject()["content"];
+                    const auto content=request.value("messages").toArray().last().toObject().value("content");
                     if (content.isArray() && request["stream"]==false) {
                         auto url=content.toArray().at(1).toObject()["image_url"].toObject()["url"].toString();
                         if (!url.startsWith("data:image/") || !url.contains(";base64,")) return s->abort();
@@ -59,7 +60,11 @@ int main(int argc, char **argv) {
                         QJsonObject delta{{"content",content.toString()}};
                         QJsonObject payload{{"choices",QJsonArray{QJsonObject{{"delta",delta}}}}};
                         type = "text/event-stream";
-                        response = "data: "+QJsonDocument(payload).toJson(QJsonDocument::Compact)+"\n\ndata: [DONE]\n\n";
+                        response = "data: "+QJsonDocument(payload).toJson(QJsonDocument::Compact)+"\n\n";
+                        if (content=="length") response+="data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n";
+                        if (content=="error") response+="data: {\"error\":{\"message\":\"test error\"}}\n\n";
+                        if (content=="stop") response+="data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n";
+                        else if (content!="interrupted") response+="data: [DONE]\n\n";
                     }
                 } else return s->abort();
                 s->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "+type+

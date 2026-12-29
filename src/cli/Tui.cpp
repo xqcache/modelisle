@@ -3,6 +3,7 @@
 #include "ModelNames.h"
 #include "models/DraftSources.h"
 #include "Terminal.h"
+#include "network/DownloadRoute.h"
 #include "daemon/Start.h"
 #include "daemon/LaunchMemory.h"
 #include "engine/LaunchProfile.h"
@@ -168,6 +169,13 @@ QString bytes(const Map &m,const char *key) {
     return m.value(key).toLongLong()>0?sizeText(m.value(key).toLongLong()):"—";
 }
 QString routeName(bool system) {return system?tr("System proxy","系统代理"):tr("Direct","直连");}
+QString fileRole(const QString &role) {
+    if (role=="model" || role=="weight") return tr("Model","主模型");
+    if (role=="vision" || role=="projection") return tr("Projector","视觉投影");
+    if (role=="encoder") return tr("Text encoder","文本编码器");
+    if (role=="vae") return "VAE";
+    return tr("Component","组件");
+}
 QString resolution(const Map &m) {
     return str(m,"resultWidth",str(m,"width"))+" × "+str(m,"resultHeight",str(m,"height"));
 }
@@ -273,9 +281,12 @@ struct Dashboard {
     QJsonArray transcript;
     bool imageSearch=false;
     bool searching=false,streaming=false,quit=false;
-    List variants,preview;
+    List variants,preview,alternate;
+    bool componentList=false,routeEditing=false;
+    QString routeInput,routeError;
+    int modelRecommendation=-1;
     QString previewKey;
-    int variant=0,recommend=-1;
+    int variant=0,recommend=-1,projector=-1;
     QString language=Language::mode(readConfig("config/settings.json").value("language").toString());
     QStringList filters() const { return {tr("All","全部"),"INFO","WARN","HTTP"}; }
     QStringList intervals() const { return {tr("1 min","1 分钟"),tr("5 min","5 分钟"),tr("1 h","1 小时")}; }
@@ -768,13 +779,17 @@ struct Dashboard {
             break;
         case Discover: {
             line(str(m,"repo"),Blue);
+            if (imageSearch && !alternate.isEmpty())
+                line(componentList ? tr("Components · C Models","组件 · C 主模型") : tr("Models · C Components","主模型 · C 组件"),Mint);
             if (variants.isEmpty()) {line(tr("Enter  Load versions","Enter  查看可用版本"),Dim);break;}
             int count=qMax(1,end-i-(lower?0:4));
             int first=qBound(0,variant-count/2,qMax(0,int(variants.size())-count));
             for (int j=first;j<first+count && j<variants.size();++j) {
                 auto v=variants[j].toMap();
-                const auto label=str(v,"quant");
+                auto label=str(v,"quant");
+                if (v.contains("sharedShard")) label+=" · "+str(v,"sharedShard");
                 if (imageSearch) {
+                    if (componentList) label=fileRole(str(v,"role"))+" "+label;
                     const auto suffix=(recommend==j?QString("AI "):QString())+bytes(v,"bytes");
                     c.put(x+2,i,w-5-width(suffix),(variant==j?"> ":"  ")+tail(label,w-9-width(suffix)),variant==j?Mint:Text);
                     c.right(x+2,i++,w-4,suffix,Blue);
@@ -785,13 +800,20 @@ struct Dashboard {
             line(ui(str(v,"editionLabel",""))+" "+idOf(v),Purple);
             if (imageSearch) {
                 pair(tr("Route","模型下载"),routeName(data.modelSystem),Blue);
-                line(tr("D  Review files and dependencies","D  核对文件与依赖"),Mint);
+                line(componentList ? fileRole(str(v,"role"))+tr(" · Component only"," · 仅下载组件"):
+                     tr("D  Review files and dependencies","D  核对文件与依赖"),Mint);
                 line(str(v,"quant"),Purple);
                 break;
             }
             auto file=v.value("files").toList().value(0).toMap();
             line(QFileInfo(str(file,"path")).fileName(),Dim);
-            pair(tr("Projectors","可用视觉组件"),QString::number(v.value("projectors").toList().size()));
+            const auto choices=v.value("projectors").toList();
+            if (!choices.isEmpty()) {
+                const auto fileName=projector<0 ?
+                    (v.value("confirmProjector").toBool()?tr("Text only · manual choice","仅文本 · 请手动选择"):tr("Auto","自动")) :
+                    str(choices.value(projector).toMap(),"path").section('/',2);
+                pair(tr("P Projector","P 视觉投影"),fileName,projector<0?Dim:Blue);
+            }
             pair(tr("Model downloads","模型下载"),routeName(data.modelSystem),Blue);
             if (recommend<0) line(tr("Manual selection","需手动选择版本"),Amber);
             break;
@@ -882,6 +904,10 @@ struct Dashboard {
             };
             for (const auto &v : transcript) message(v.toObject()["role"]=="user",v.toObject()["content"].toString());
             if (streaming) message(false,answer);
+            else if (!answer.isEmpty()) {
+                add(tr("Incomplete reply","未完成的回答"),Amber);
+                for (const auto &l : answer.split('\n')) add(l,Text);
+            }
         }
         int count=h-(logs?8:10);
         int start=qMax(0,int(lines.size())-count-scroll);
@@ -942,16 +968,19 @@ struct Dashboard {
             if(checks.value("repair").toStringList().isEmpty()) {notice=tr("No automatic repairs","没有可自动修复的文件");return;}
             pending={{"op","download"},{"action","repair"},{"model",Map{{"id",fileModel}}},
                      {"paths",checks.value("repair")},{"proxy",route()}};
-            question=tr("Repair ","修复 ")+bytes(checks,"bytes")+" · "+route()+"\n"+checks.value("repair").toStringList().join("\n");
+            question=tr("Repair ","修复 ")+bytes(checks,"bytes")+"\n"+checks.value("repair").toStringList().join("\n");
         } else if(key=='a' || isEnter(key)) {
             const auto selected=isEnter(key)?QStringList{rows.value(fileIndex).toMap().value("path").toString().section('/',2)}:plan.value("names").toStringList();
             const auto local=ModelHealth::modelById(fileModel);
             auto part=ModelHealth::selectFiles(local,plan,selected);
             if(part.isEmpty() || selected.isEmpty()) {notice=tr("Check for changes first","请先检查可更新的文件");return;}
             auto updated=plan.value("model").toMap();
-            updated["selectedUpdates"]=selected;
+            const auto obstacle=ModelHealth::updateBlock(part,chinese);
+            if(!obstacle.isEmpty()) {notice=obstacle;return;}
+            const auto names=part.value("names").toStringList();
+            updated["selectedUpdates"]=names;
             pending={{"op","download"},{"action","update"},{"model",updated},{"id",fileModel},{"base",plan.value("base")},{"proxy",route()}};
-            question=tr("Update ","更新 ")+bytes(part,"size")+" · "+route()+"\n"+selected.join("\n");
+            question=tr("Update ","更新 ")+bytes(part,"size")+"\n"+names.join("\n");
         }
     }
     QString draftModel, draftEngine, draftVersion, draftRule, draftQuery;
@@ -1049,16 +1078,54 @@ struct Dashboard {
                 pending={{"op","bind"},{"model",m},{"engine",draftEngine},{"folder",row.value("folder")}};
                 return;
             }
-            question=draftModel+" · "+draftEngine+" · "+route()+" / "+bytes(row,"downloadBytes")+
+            question=draftModel+" · "+draftEngine+" / "+bytes(row,"downloadBytes")+
                 "   "+str(row,"previous")+" → "+str(row,"repo")+" / "+str(row,"file")+
                 tr("  Confirm compatibility. Keep old files.","  请确认兼容性，原文件会保留。");
             pending={{"op","download"},{"action","updateDraft"},{"model",Map{{"id",draftModel}}},
                      {"metadata",row.value("metadata")},{"choice",row.value("choice")},{"base",row.value("base")},{"proxy",route()}};
         }
     }
+    bool canChangeRoute() const {
+        const auto action=pending.value("action").toString();
+        return pending.contains("proxy") && action!="rollback" && action!="rollbackTool";
+    }
+    void editRoute(int key) {
+        routeError.clear();
+        if (key==27) routeEditing=false;
+        else if (isEnter(key)) {
+            auto value=routeInput.trimmed();
+            auto normalized=DownloadRoute::resolve(value);
+            if (value.isEmpty() || normalized.isEmpty()) {
+                routeError=tr("Invalid route. No credentials.","路由无效，请勿输入用户名或密码。");
+                return;
+            }
+            pending["proxy"]=normalized;
+            routeEditing=false;
+        } else if (key==8 || key==127) routeInput.chop(1);
+        else if (key==21) routeInput.clear();
+        else if (key>=32 && key<127 && routeInput.size()<512) routeInput+=QChar(key);
+        if (!routeEditing) {routeInput.clear();scroll=0;}
+    }
     void dialog(Canvas &c,int w,int h) const {
         int n=qMin(w-2,78);
+        if (routeEditing) {
+            int x=(w-n)/2,y=(h-9)/2;
+            for (int i=0;i<9;++i) c.fill(x,y+i,n);
+            c.box(x,y,n,9,tr("Download route","本次下载路由"),"");
+            c.put(x+2,y+1,n-4,"system  /  direct  /  http://  /  socks5://",Blue);
+            c.put(x+2,y+2,n-4,tr("Applies to this task only","仅对本次任务生效"),Dim);
+            c.put(x+2,y+4,n-4,"> "+tail(routeInput,n-8)+"_",Text);
+            c.put(x+2,y+5,n-4,routeError,Amber);
+            c.put(x+2,y+7,n-4,tr("Enter Apply   Esc Cancel   Ctrl+U Clear","Enter 应用   Esc 取消   Ctrl+U 清空"),Mint);
+            return;
+        }
         auto lines=wrap(question,n-4);
+        const bool routing=canChangeRoute();
+        if (routing) {
+            auto value=pending.value("proxy").toString();
+            if (value=="system" || value=="direct") value=routeName(value=="system");
+            lines=wrap(tr("Route  ","本次路由  ")+value,n-4)+lines;
+        }
         if (!memory.isEmpty()) {
             for (auto &part : memory.split(chinese?"，":", ")) lines+=wrap(part,n-4);
         }
@@ -1074,7 +1141,9 @@ struct Dashboard {
             lines<<idOf(m);
             for (auto v : m.value("files").toList()) {
                 auto f=v.toMap();
-                lines+=wrap(str(f,"role")+"  "+str(f,"path")+"  "+bytes(f,"size"),n-4);
+                auto source=str(f,"repo","");
+                lines+=wrap(fileRole(str(f,"role"))+"  "+(source.isEmpty()?QString():source+"/")+
+                            str(f,"path")+"  "+bytes(f,"size"),n-4);
             }
         }
         int height=qMin(h,int(lines.size())+5), x=(w-n)/2, y=(h-height)/2;
@@ -1083,7 +1152,8 @@ struct Dashboard {
         c.box(x,y,n,height,tr("Confirm","确认操作"),lines.size()>height-5?"PgUp/PgDn":"");
         for (int i=0;i<height-5;++i) c.put(x+2,y+1+i,n-4,lines[start+i],i==0 || !memory.isEmpty()?Amber:Text);
         c.rule(x+2,y+height-3,n-4);
-        c.put(x+2,y+height-2,n-4,tr("Enter Confirm   Esc Cancel","Enter 确认   Esc 取消"),Mint);
+        c.put(x+2,y+height-2,n-4,tr("Enter Confirm   Esc Cancel","Enter 确认   Esc 取消")+
+              (routing?tr("   P Route","   P 路由"):QString()),Mint);
     }
     QStringList render(QSize size) const {
         int w=qBound(1,size.width()-1,240),h=qBound(1,size.height(),100);
@@ -1217,17 +1287,21 @@ struct Dashboard {
         for (const auto &v : data.rows[Models]) if (idOf(v.toMap())==idOf(m)) {
             notice=tr("Already installed","本地已安装");return;
         }
+        if (!Match::selectableLanguage(m)) {notice=tr("No weights","没有主权重");return;}
         auto match=Match::language(device,{m});
         List files;
         qint64 total=0;
         for (const auto &file : m.value("files").toList())
             if (file.toMap().value("role")=="weight") files<<file;
         if (files.isEmpty()) {notice=tr("No weights","没有主权重");return;}
-        if (match.value("vision").toBool()) files<<m.value("projectors").toList().at(match.value("projector").toInt());
+        const auto choices=m.value("projectors").toList();
+        int choice=projector>=0?projector:(match.value("vision").toBool()?match.value("projector").toInt():-1);
+        if (choice>=0 && choice<choices.size()) files<<choices.at(choice);
+        else if (isXiaomiOcr(m)) {notice=tr("Choose a projector","请选择当前模型的视觉投影");return;}
         for (const auto &f : files) total+=f.toMap().value("size").toLongLong();
         m.remove("projectors");
         m["files"]=files;
-        question=str(m,"repo")+" · "+str(m,"quant")+" · "+sizeText(total)+" · "+routeName(data.modelSystem);
+        question=str(m,"repo")+" · "+str(m,"quant")+" · "+sizeText(total);
         if (!match.value("ok").toBool()) question+=" · "+str(match,"reason");
         pending={{"op","download"},{"action","pull"},{"model",m},{"proxy",route()}};
     }
@@ -1237,6 +1311,7 @@ struct Dashboard {
             return;
         }
         transcript={};
+        answer.clear();
         if (!sid.isEmpty()) {
             auto messages=History::messages(sid);
             if (messages.isEmpty()) {notice=tr("Conversation unavailable","会话不可用");return;}
@@ -1259,7 +1334,7 @@ struct Dashboard {
         notice.clear();
         scroll=0;
         if (prompt=="/exit") {chat.clear();timer.invalidate();return;}
-        if (prompt=="/clear") {session.clear();transcript={};return;}
+        if (prompt=="/clear") {session.clear();transcript={};answer.clear();return;}
         if (prompt.trimmed().isEmpty()) return;
         transcript.append(QJsonObject{{"role","user"},{"content",prompt}});
         streaming=true;
@@ -1279,8 +1354,10 @@ struct Dashboard {
             transcript.append(QJsonObject{{"role","assistant"},{"content",answer}});
             if (!answer.isEmpty() && !History::append(str(chat,"engine"),Ipc::archiveKey(chat),session,prompt,answer,false))
                 notice=tr("Cannot save conversation","会话保存失败");
+            answer.clear();
         } catch (const Failure &e) {
             notice=e.message;
+            answer=e.details.value("partial").toString();
             transcript.removeLast();
             input=prompt;
         }
@@ -1338,11 +1415,23 @@ struct Dashboard {
             }
             if (key=='/') { searching=true;input.clear();return; }
             if (id.isEmpty()) return;
+            if (key=='c' && imageSearch && !variants.isEmpty() && !alternate.isEmpty()) {
+                variants.swap(alternate);
+                componentList=!componentList;
+                recommend=componentList?-1:modelRecommendation;
+                variant=qMax(0,recommend);
+                return;
+            }
             if (enter || ((key=='a' || key=='v') && variants.isEmpty()))
                 submit({{"op","versions"},{"query",id},{"images",imageSearch},{"proxy",route()}});
-            else if (key=='v') variant=(variant+1)%variants.size();
+            else if (key=='v') {projector=-1;variant=(variant+1)%variants.size();}
+            else if (key=='p' && !imageSearch) {
+                const auto count=version().value("projectors").toList().size();
+                projector=projector+1<count?projector+1:-1;
+                if (projector>=0) notice=str(version().value("projectors").toList().at(projector).toMap(),"path");
+            }
             else if (key=='a') {
-                if (recommend>=0) variant=recommend;
+                if (recommend>=0) {projector=-1;variant=recommend;}
                 else notice=tr("No automatic match","无自动匹配版本");
             } else if (key=='d') downloadPlan();
             return;
@@ -1369,7 +1458,7 @@ struct Dashboard {
             auto target=key=='b'?str(m,"backup",""):str(checked,"version","");
             if (target.isEmpty() || target==str(m,"current")) {notice=tr("No other version available","无可用版本");return;}
             auto verb=key=='b'?"rollback":str(m,"current","").isEmpty()?"install":"update";
-            question=QString(verb)+"  "+str(m,"name")+"  "+str(m,"current")+" → "+target+"  "+routeName(toolSystem());
+            question=QString(verb)+"  "+str(m,"name")+"  "+str(m,"current")+" → "+target;
             pending={{"op","tool"},{"action",verb},{"id",id},{"proxy",route(true)},{"current",m.value("current").toString()},{"version",target}};
             if (image) {
                 pending["op"]="image";
@@ -1500,15 +1589,20 @@ struct Dashboard {
                 notice=tr("Draft submitted","已提交草稿模型任务");
             }
             else if (submitted.value("op")=="image" && submitted.value("action")=="plan") {
-                question=str(selected(),"repo")+" · "+bytes(result,"bytes")+" · "+routeName(data.modelSystem);
+                question=str(selected(),"repo")+" · "+bytes(result,"bytes");
                 pending={{"op","image"},{"action","pull"},{"id",idOf(result)},{"catalog",true},{"model",result},{"proxy",submitted.value("proxy")}};
             } else if (submitted.value("op")=="search") {
                 data.rows[Discover]=result.value("items").toList();
                 cursor[Discover]=0;
             } else if (submitted.value("op")=="versions") {
                 variants=result.value("items").toList();
-                recommend=result.value("index").toInt();
+                alternate=result.value("components").toList();
+                modelRecommendation=result.value("index",-1).toInt();
+                componentList=variants.isEmpty() && !alternate.isEmpty();
+                if (componentList) variants.swap(alternate);
+                recommend=componentList?-1:modelRecommendation;
                 variant=qMax(0,recommend);
+                projector=-1;
             } else if (submitted.value("op")=="tools") {
                 latest=result.value("updates").toMap();
                 notice=str(result,"notice",tr("Checked","检查完成"));
@@ -1552,10 +1646,11 @@ struct Dashboard {
                 dirty=false;
                 previous=size;
             }
-            auto key=screen.key(searching || !chat.isEmpty());
+            auto key=screen.key(searching || !chat.isEmpty() || routeEditing);
             if (!key) continue;
             dirty=true;
             if (key==Terminal::Quit || key==3 || key==4) break;
+            if (routeEditing) {editRoute(key);continue;}
             if (busy) {
                 if (key==27 && submitted.value("op")=="draftSearch") {
                     busy=false;
@@ -1576,6 +1671,10 @@ struct Dashboard {
             }
             if (searching || !chat.isEmpty()) {edit(key);continue;}
             if (!pending.isEmpty()) {
+                if ((key=='p' || key=='P') && canChangeRoute()) {
+                    routeError.clear();routeInput.clear();routeEditing=true;
+                    continue;
+                }
                 if (isEnter(key)) {
                     if (pending.value("op")=="setting") saveSetting(idOf(pending));
                     else if (pending.value("op")=="erase") {
