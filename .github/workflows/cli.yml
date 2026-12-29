@@ -18,11 +18,13 @@ jobs:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, macos-15, windows-2022]
     runs-on: ${{ matrix.os }}
+    env:
+      QT_FORCE_STDERR_LOGGING: "1"
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 702677946b8ee93aa42f2384a494fe3581ef28de
+          ref: 593ab3f5af711fa6aff25b8c4abebf2954f4b419
           persist-credentials: false
       - uses: jurplel/install-qt-action@v4
         with:

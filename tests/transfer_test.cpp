@@ -741,7 +741,7 @@ class DownloadTest : public QObject {
         QVERIFY(dir.isValid());
         qputenv("LLM_STUDIO_HOME",dir.path().toUtf8());
         const QString repo="sample/Model-8B-GGUF";
-        QVERIFY(QDir().mkpath(path("config")));
+        QVERIFY(QDir().mkpath(QFileInfo(path("config/settings.json")).absolutePath()));
         QVERIFY(QDir().mkpath(path("models/"+repo)));
         QVERIFY(write("config/settings.json",{{"models",path("models")}}));
         List siblings;
